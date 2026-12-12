@@ -19,6 +19,10 @@ export default defineConfig({
       emptyOutDir: true,
       rollupOptions: {
         input: path.resolve(__dirname, 'src/main/index.ts'),
+        output: {
+          format: 'cjs',
+          entryFileNames: '[name].js',
+        },
       },
     },
   },
@@ -29,6 +33,10 @@ export default defineConfig({
       emptyOutDir: false,       // must NOT wipe main/index.js already built above
       rollupOptions: {
         input: path.resolve(__dirname, 'src/main/preload.ts'),
+        output: {
+          format: 'cjs',
+          entryFileNames: '[name].js',
+        },
       },
     },
   },
@@ -52,3 +60,4 @@ export default defineConfig({
     },
   },
 });
+

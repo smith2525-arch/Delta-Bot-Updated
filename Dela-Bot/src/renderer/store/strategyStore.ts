@@ -74,6 +74,14 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
     try {
       set({ isLoading: true });
 
+      if (!window.electronAPI) {
+        set({
+          isLoading: false,
+          error: 'Electron preload bridge (window.electronAPI) is unavailable. Restart via npm run dev.',
+        });
+        return;
+      }
+
       // Always register IPC listeners on first call, regardless of whether config exists.
       // This ensures events fired during saveConfig → strategy.initialize() are received.
       if (!ipcListenersRegistered) {
@@ -302,3 +310,4 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
     set({ metrics });
   },
 }));
+

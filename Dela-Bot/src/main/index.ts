@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu, Tray } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage } from 'electron';
 import path from 'path';
 import fs from 'fs';
 import { RollingATMStrategy } from '@strategies/rollingATM';
@@ -99,8 +99,16 @@ function persistCurrentStrategyState(): void {
   }
 }
 
+function resolvePreloadPath(): string {
+  for (const name of ['preload.js', 'preload.cjs', 'preload.mjs']) {
+    const candidate = path.join(__dirname, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return path.join(__dirname, 'preload.js');
+}
+
 function createWindow(): void {
-  const preload = path.join(__dirname, 'preload.js');
+  const preload = resolvePreloadPath();
 
   mainWindow = new BrowserWindow({
     width: 1600,
@@ -137,24 +145,34 @@ function createWindow(): void {
   createMenu();
 }
 
-function createTray(): void {
+async function createTray(): Promise<void> {
   if (tray) return;
-  tray = new Tray(process.execPath);
-  tray.setToolTip('Delta Bot is running in background');
-  tray.setContextMenu(Menu.buildFromTemplate([
-    {
-      label: 'Show Delta Bot',
-      click: () => showMainWindow(),
-    },
-    {
-      label: 'Exit',
-      click: () => {
-        isQuitting = true;
-        app.quit();
+  try {
+    let icon = nativeImage.createEmpty();
+    try {
+      icon = await app.getFileIcon(process.execPath);
+    } catch {
+      // Fallback to empty NativeImage if executable icon extraction fails in dev
+    }
+    tray = new Tray(icon);
+    tray.setToolTip('Delta Bot is running in background (PAPER Mode)');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      {
+        label: 'Show Delta Bot',
+        click: () => showMainWindow(),
       },
-    },
-  ]));
-  tray.on('double-click', () => showMainWindow());
+      {
+        label: 'Exit',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]));
+    tray.on('double-click', () => showMainWindow());
+  } catch (err) {
+    console.warn('Tray initialization skipped:', err);
+  }
 }
 
 function createMenu(): void {
