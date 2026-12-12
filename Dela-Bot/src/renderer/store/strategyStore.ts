@@ -163,10 +163,22 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
 
   saveConfig: async (config: StrategyConfig) => {
     try {
-      set({ isLoading: true });
-      await window.electronAPI.strategy.saveConfig(config);
-      set({ config, isLoading: false, error: null });
-      get().addLog('Configuration saved successfully');
+      const nextMode = config.executionMode === 'LIVE' ? 'LIVE' : 'PAPER';
+      set((prev) => ({
+        isLoading: true,
+        config: { ...config, executionMode: nextMode },
+        state: prev.state
+          ? { ...prev.state, executionMode: nextMode, isInitialized: false }
+          : null,
+        error: null,
+      }));
+
+      await window.electronAPI.strategy.saveConfig({ ...config, executionMode: nextMode });
+      const savedConfig = await window.electronAPI.strategy.getConfig();
+      if (savedConfig) {
+        set({ config: savedConfig });
+      }
+      get().addLog(`Configuration saved (${savedConfig?.executionMode ?? nextMode} mode)`);
 
       // Initialize strategy after saving config
       await window.electronAPI.strategy.initialize();
@@ -175,16 +187,20 @@ export const useStrategyStore = create<StrategyStoreState>((set, get) => ({
       try {
         const s = await window.electronAPI.strategy.getState();
         if (s) set({ state: s, isActive: s.isActive });
-      } catch { /* state will arrive via stateChanged event */ }
+      } catch {
+        /* state will arrive via stateChanged event */
+      }
 
-      set({ isInitialized: true });
+      set({ isInitialized: true, isLoading: false });
       get().addLog('Strategy initialized');
 
       // Refresh account info with new credentials
       try {
         const info = await window.electronAPI.account.getInfo();
         set({ accountInfo: info });
-      } catch { /* best-effort */ }
+      } catch {
+        /* best-effort */
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       set({ isLoading: false, error: message });

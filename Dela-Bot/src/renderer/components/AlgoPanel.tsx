@@ -55,7 +55,7 @@ export const AlgoPanel: React.FC = () => {
   const confirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startConfirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const execMode = state?.executionMode ?? config?.executionMode ?? 'PAPER';
+  const execMode = config?.executionMode ?? state?.executionMode ?? 'PAPER';
   const isLiveMode = execMode === 'LIVE';
   const isTestnet =
     (config?.restUrl ?? '').includes('testnet') ||

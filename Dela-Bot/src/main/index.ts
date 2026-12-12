@@ -9,6 +9,7 @@ import { validateConfig, normalizeStrategyConfig, generateOrderId } from '@utils
 // ── Fault-tolerant file persistence (handles C:\ ENOSPC by falling back to app drive) ──
 let useFallbackDataDir = false;
 let lastDiskWarnMs = 0;
+let cachedConfig: StrategyConfig | null = null;
 
 function getDataDir(): string {
   if (useFallbackDataDir) {
@@ -62,6 +63,9 @@ const URL_MIGRATIONS: Record<string, { rest: string; ws: string }> = {
 };
 
 function loadConfig(): StrategyConfig | null {
+  if (cachedConfig) {
+    return { ...cachedConfig };
+  }
   const candidates = [
     path.join(process.cwd(), '.delta-bot-data', 'delta-bot-config.json'),
     path.join(app.getPath('userData'), 'delta-bot-config.json'),
@@ -93,7 +97,8 @@ function loadConfig(): StrategyConfig | null {
         cfg.wsUrl = migration.ws;
         persistConfig(cfg);
       }
-      return cfg;
+      cachedConfig = cfg;
+      return { ...cfg };
     } catch {
       // try next candidate
     }
@@ -103,6 +108,7 @@ function loadConfig(): StrategyConfig | null {
 
 function persistConfig(config: StrategyConfig): void {
   const normalized = normalizeStrategyConfig(config);
+  cachedConfig = normalized;
   safeWriteJson('delta-bot-config.json', normalized);
 }
 
