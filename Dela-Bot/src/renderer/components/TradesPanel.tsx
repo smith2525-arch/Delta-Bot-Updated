@@ -152,13 +152,15 @@ export const TradesPanel: React.FC = () => {
                 <th>Mode</th>
                 <th>Status</th>
                 <th>Entry</th>
+                <th>Mark</th>
+                <th>PnL</th>
                 <th>Time</th>
               </tr>
             </thead>
             <tbody>
               {activeLegs.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="no-trades">
+                  <td colSpan={10} className="no-trades">
                     No open PAPER positions
                   </td>
                 </tr>
@@ -183,6 +185,14 @@ export const TradesPanel: React.FC = () => {
                       </span>
                     </td>
                     <td>{fmtPrice(leg.entryPrice)}</td>
+                    <td>{fmtPrice(leg.currentPrice)}</td>
+                    <td
+                      className={`col-pnl ${leg.pnl !== undefined ? (leg.pnl >= 0 ? 'profit' : 'loss') : ''}`}
+                    >
+                      {leg.pnl !== undefined
+                        ? `${leg.pnl >= 0 ? '+' : ''}$${leg.pnl.toFixed(Math.abs(leg.pnl) > 0 && Math.abs(leg.pnl) < 1 ? 4 : 2)}`
+                        : '-'}
+                    </td>
                     <td className="col-time">{fmtTime(leg.entryTime)}</td>
                   </tr>
                 ))

@@ -433,6 +433,7 @@ export class RollingATMStrategy extends EventEmitter {
 
     this.state.lastPrice = this.state.currentPrice > 0 ? this.state.currentPrice : price;
     this.state.currentPrice = price;
+    this.recomputePaperPnLFromCurrentPrices(true);
 
     const move = this.config.adjustmentMovement ?? 400;
     let currentRef = this.state.lastTriggerLevel;
@@ -745,6 +746,30 @@ export class RollingATMStrategy extends EventEmitter {
       this.log(`[Preview][PAPER] ${context.scenarioName}: ${preview.length} incremental order(s) -> ${previewDesc}`);
     }
 
+    // Best-effort fetch of live option mark prices for any strikes listed on Delta Exchange
+    const liveEntryMarks = new Map<number, number>();
+    if (this.productIdMap.size > 0 && preview.length > 0) {
+      const pids = Array.from(
+        new Set(
+          preview
+            .map((i) => this.getProductId(i.strikePrice, i.legType))
+            .filter((id): id is number => id !== null),
+        ),
+      );
+      if (pids.length > 0) {
+        try {
+          const tickers = await this.api.getTickers(pids);
+          for (const t of tickers) {
+            const tid = t.product_id !== undefined ? Number(t.product_id) : Number(t.id);
+            const mark = Number(t.mark_price) > 0 ? Number(t.mark_price) : Number(t.last_price);
+            if (tid > 0 && mark > 0) liveEntryMarks.set(tid, mark);
+          }
+        } catch {
+          // Fall back to synthetic paper fill price
+        }
+      }
+    }
+
     for (const item of preview) {
       const orderId = generateOrderId();
       const ledgerRecord: OrderLedgerRecord = {
@@ -800,7 +825,10 @@ export class RollingATMStrategy extends EventEmitter {
 
       // Execute simulated PAPER fill (ZERO live exchange orders)
       const lotSize = this.getLotSize(item.strikePrice, item.legType);
-      const fillPrice = this.estimatePaperFillPrice(item.strikePrice, item.legType);
+      const pid = this.getProductId(item.strikePrice, item.legType);
+      const fillPrice =
+        (pid !== null ? liveEntryMarks.get(pid) : undefined) ??
+        this.estimatePaperFillPrice(item.strikePrice, item.legType);
 
       ledgerRecord.status = 'FILLED';
       ledgerRecord.fillPrice = fillPrice;
@@ -1036,6 +1064,37 @@ export class RollingATMStrategy extends EventEmitter {
     }
   }
 
+  private recomputePaperPnLFromCurrentPrices(refreshUnlistedFromSpot: boolean): void {
+    const openLegs = this.state.actualPositions.filter(
+      (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED' && l.entryPrice !== undefined,
+    );
+    if (openLegs.length === 0) {
+      this.state.unrealizedPnL = 0;
+      return;
+    }
+
+    let unrealized = 0;
+    for (const leg of openLegs) {
+      const hasExchangeProduct =
+        this.productIdMap.size > 0 && this.getProductId(leg.strikePrice, leg.legType) !== null;
+      if (refreshUnlistedFromSpot && !hasExchangeProduct) {
+        leg.currentPrice = this.estimatePaperFillPrice(leg.strikePrice, leg.legType);
+      }
+      const mark = leg.currentPrice ?? leg.entryPrice ?? 0;
+      if (mark > 0 && leg.entryPrice !== undefined) {
+        const lotValue = leg.contractValue ?? 0.001;
+        const legPnl =
+          leg.side === 'SELL'
+            ? (leg.entryPrice - mark) * lotValue * leg.quantity
+            : (mark - leg.entryPrice) * lotValue * leg.quantity;
+        leg.pnl = legPnl;
+        unrealized += legPnl;
+      }
+    }
+    this.state.unrealizedPnL = unrealized;
+    this.syncLegacyPositionMirror();
+  }
+
   private async updateMarkPrices(): Promise<void> {
     const openLegs = this.state.actualPositions.filter(
       (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED' && l.entryPrice !== undefined,
@@ -1045,41 +1104,43 @@ export class RollingATMStrategy extends EventEmitter {
       return;
     }
 
-    if (this.productIdMap.size === 0) return;
+    if (this.productIdMap.size > 0) {
+      const productIds = Array.from(
+        new Set(
+          openLegs
+            .map((l) => this.getProductId(l.strikePrice, l.legType))
+            .filter((id): id is number => id !== null),
+        ),
+      );
 
-    const productIds = Array.from(
-      new Set(
-        openLegs
-          .map((l) => this.getProductId(l.strikePrice, l.legType))
-          .filter((id): id is number => id !== null),
-      ),
-    );
-    if (productIds.length === 0) return;
-
-    try {
-      const tickers = await this.api.getTickers(productIds);
-      let unrealized = 0;
-      for (const leg of openLegs) {
-        const pid = this.getProductId(leg.strikePrice, leg.legType);
-        const tick = tickers.find(
-          (t) => (t.product_id !== undefined ? t.product_id : Number(t.id)) === pid,
-        );
-        if (tick) {
-          const mark = tick.mark_price > 0 ? tick.mark_price : tick.last_price;
-          if (mark > 0 && leg.entryPrice !== undefined) {
-            leg.currentPrice = mark;
-            const lotValue = leg.contractValue ?? 1;
-            unrealized +=
-              leg.side === 'SELL'
-                ? (leg.entryPrice - mark) * lotValue * leg.quantity
-                : (mark - leg.entryPrice) * lotValue * leg.quantity;
+      if (productIds.length > 0) {
+        try {
+          const tickers = await this.api.getTickers(productIds);
+          for (const leg of openLegs) {
+            const pid = this.getProductId(leg.strikePrice, leg.legType);
+            if (!pid) continue;
+            const tick = tickers.find(
+              (t) => (t.product_id !== undefined ? Number(t.product_id) : Number(t.id)) === pid,
+            );
+            if (tick) {
+              const mark =
+                Number(tick.mark_price) > 0 ? Number(tick.mark_price) : Number(tick.last_price);
+              if (mark > 0) {
+                leg.currentPrice = mark;
+              }
+            }
+          }
+        } catch {
+          // If ticker fetch fails, fall back to synthetic spot-based mark estimate
+          for (const leg of openLegs) {
+            leg.currentPrice = this.estimatePaperFillPrice(leg.strikePrice, leg.legType);
           }
         }
       }
-      this.state.unrealizedPnL = unrealized;
-    } catch {
-      /* best-effort display refresh */
     }
+
+    // Always recompute synthetic marks for unlisted strikes (e.g. 47600, 48400) and sum unrealized P&L
+    this.recomputePaperPnLFromCurrentPrices(true);
   }
 
   private calcATM(price: number): number {

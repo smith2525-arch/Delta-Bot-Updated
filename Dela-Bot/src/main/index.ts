@@ -6,75 +6,151 @@ import { DeltaExchangeAPI } from '@api/deltaExchange';
 import type { StrategyConfig, StrategyState, ManualOrderParams } from '@types/strategy';
 import { validateConfig, normalizeStrategyConfig, generateOrderId } from '@utils/helpers';
 
-// ── Simple file-based persistent config ──────────────────────────────────────
-function getConfigPath(): string {
-  return path.join(app.getPath('userData'), 'delta-bot-config.json');
+// ── Fault-tolerant file persistence (handles C:\ ENOSPC by falling back to app drive) ──
+let useFallbackDataDir = false;
+let lastDiskWarnMs = 0;
+
+function getDataDir(): string {
+  if (useFallbackDataDir) {
+    return path.join(process.cwd(), '.delta-bot-data');
+  }
+  return app.getPath('userData');
 }
 
-function getStatePath(): string {
-  return path.join(app.getPath('userData'), 'delta-bot-state.json');
+function safeWriteJson(
+  fileName: 'delta-bot-config.json' | 'delta-bot-state.json',
+  payload: unknown,
+): void {
+  const json = JSON.stringify(payload);
+  try {
+    const target = path.join(getDataDir(), fileName);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, json, 'utf-8');
+  } catch (err: any) {
+    if (
+      !useFallbackDataDir &&
+      (err?.code === 'ENOSPC' || String(err?.message).includes('no space left'))
+    ) {
+      useFallbackDataDir = true;
+      try {
+        const fallbackTarget = path.join(getDataDir(), fileName);
+        fs.mkdirSync(path.dirname(fallbackTarget), { recursive: true });
+        fs.writeFileSync(fallbackTarget, json, 'utf-8');
+        return;
+      } catch {
+        // Ignore secondary write failure so tick loop never crashes
+      }
+    }
+    const now = Date.now();
+    if (now - lastDiskWarnMs > 60_000) {
+      lastDiskWarnMs = now;
+      console.warn(`[Persist Warning] Could not save ${fileName}:`, err?.message ?? err);
+    }
+  }
 }
 
 // Map of old/wrong URLs → correct India URLs
 const URL_MIGRATIONS: Record<string, { rest: string; ws: string }> = {
-  'https://testnet-api.delta.exchange':  { rest: 'https://cdn-ind.testnet.deltaex.org',   ws: 'wss://cdn-ind.testnet.deltaex.org/v2/stream/me' },
-  'https://api.delta.exchange':          { rest: 'https://api.india.delta.exchange',       ws: 'wss://socket.india.delta.exchange/v2/stream/me' },
+  'https://testnet-api.delta.exchange': {
+    rest: 'https://cdn-ind.testnet.deltaex.org',
+    ws: 'wss://cdn-ind.testnet.deltaex.org/v2/stream/me',
+  },
+  'https://api.delta.exchange': {
+    rest: 'https://api.india.delta.exchange',
+    ws: 'wss://socket.india.delta.exchange/v2/stream/me',
+  },
 };
 
 function loadConfig(): StrategyConfig | null {
-  try {
-    const filePath = getConfigPath();
-    if (fs.existsSync(filePath)) {
+  const candidates = [
+    path.join(process.cwd(), '.delta-bot-data', 'delta-bot-config.json'),
+    path.join(app.getPath('userData'), 'delta-bot-config.json'),
+  ];
+  // Prefer most recently modified config if both exist
+  const existing = candidates
+    .filter((p) => {
+      try {
+        return fs.existsSync(p);
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => {
+      try {
+        return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
+      } catch {
+        return 0;
+      }
+    });
+
+  for (const filePath of existing) {
+    try {
       const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as StrategyConfig;
       const cfg = normalizeStrategyConfig(raw);
-      // Migrate old global URLs to correct India URLs
       const migration = URL_MIGRATIONS[cfg.restUrl];
       if (migration) {
         cfg.restUrl = migration.rest;
-        cfg.wsUrl   = migration.ws;
-        persistConfig(cfg); // persist so UI reflects the migrated URL
+        cfg.wsUrl = migration.ws;
+        persistConfig(cfg);
       }
       return cfg;
+    } catch {
+      // try next candidate
     }
-  } catch {
-    // corrupted file – ignore
   }
   return null;
 }
 
 function persistConfig(config: StrategyConfig): void {
   const normalized = normalizeStrategyConfig(config);
-  const filePath = getConfigPath();
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(normalized, null, 2), 'utf-8');
+  safeWriteJson('delta-bot-config.json', normalized);
 }
 
 function loadPersistedState(): StrategyState | null {
-  try {
-    const filePath = getStatePath();
-    if (!fs.existsSync(filePath)) return null;
-    const state = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as StrategyState;
-    return state;
-  } catch {
-    // corrupted file - ignore
-    return null;
+  const candidates = [
+    path.join(process.cwd(), '.delta-bot-data', 'delta-bot-state.json'),
+    path.join(app.getPath('userData'), 'delta-bot-state.json'),
+  ];
+  const existing = candidates
+    .filter((p) => {
+      try {
+        return fs.existsSync(p);
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => {
+      try {
+        return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
+      } catch {
+        return 0;
+      }
+    });
+
+  for (const filePath of existing) {
+    try {
+      return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as StrategyState;
+    } catch {
+      // try next
+    }
   }
+  return null;
 }
 
 function persistStrategyState(state: StrategyState): void {
-  const filePath = getStatePath();
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf-8');
+  safeWriteJson('delta-bot-state.json', state);
 }
 
 function clearPersistedState(): void {
-  try {
-    const filePath = getStatePath();
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
+  for (const dir of [app.getPath('userData'), path.join(process.cwd(), '.delta-bot-data')]) {
+    try {
+      const filePath = path.join(dir, 'delta-bot-state.json');
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
 }
 // ─────────────────────────────────────────────────────────────────────────────
@@ -103,11 +179,7 @@ function showMainWindow(): void {
 
 function persistCurrentStrategyState(): void {
   if (!strategy) return;
-  try {
-    persistStrategyState(strategy.getState());
-  } catch (e) {
-    console.error('Failed to persist strategy state:', e);
-  }
+  persistStrategyState(strategy.getState());
 }
 
 function resolvePreloadPath(): string {
@@ -134,7 +206,6 @@ function createWindow(): void {
     },
   });
 
-  // electron-vite sets ELECTRON_RENDERER_URL in dev mode
   if (!app.isPackaged && process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL']);
     mainWindow.webContents.openDevTools({ mode: 'detach' });
@@ -146,7 +217,6 @@ function createWindow(): void {
     mainWindow = null;
   });
 
-  // Keep strategy and positions running when user closes the window.
   mainWindow.on('close', (event) => {
     if (isQuitting) return;
     event.preventDefault();
@@ -167,19 +237,21 @@ async function createTray(): Promise<void> {
     }
     tray = new Tray(icon);
     tray.setToolTip('Delta Bot is running in background (PAPER Mode)');
-    tray.setContextMenu(Menu.buildFromTemplate([
-      {
-        label: 'Show Delta Bot',
-        click: () => showMainWindow(),
-      },
-      {
-        label: 'Exit',
-        click: () => {
-          isQuitting = true;
-          app.quit();
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: 'Show Delta Bot',
+          click: () => showMainWindow(),
         },
-      },
-    ]));
+        {
+          label: 'Exit',
+          click: () => {
+            isQuitting = true;
+            app.quit();
+          },
+        },
+      ]),
+    );
     tray.on('double-click', () => showMainWindow());
   } catch (err) {
     console.warn('Tray initialization skipped:', err);
@@ -240,8 +312,6 @@ ipcMain.handle('strategy:saveConfig', async (_event, config: StrategyConfig) => 
     throw new Error(`Invalid config: ${validation.errors.join(', ')}`);
   }
   persistConfig(config);
-  // Clear stale persisted state when saving new config while stopped so new Initial ATM
-  // and spacing parameters take effect immediately on initialize().
   if (!strategy || !strategy.getState().isActive) {
     clearPersistedState();
   }
@@ -258,14 +328,13 @@ ipcMain.handle('strategy:initialize', async () => {
     const persistedState = loadPersistedState();
     strategy = new RollingATMStrategy(config, persistedState);
 
-    // Set up message passing
     strategy.on('log', (message: string) => {
       mainWindow?.webContents.send('strategy:log', message);
     });
 
     strategy.on('stateChanged', (state: StrategyState) => {
+      // UI-only push — do NOT write disk on every 200ms flat price tick!
       mainWindow?.webContents.send('strategy:stateChanged', state);
-      persistStrategyState(state);
     });
 
     strategy.on('error', (error: Error) => {
@@ -284,13 +353,16 @@ ipcMain.handle('strategy:initialize', async () => {
 
     strategy.on('rolled', (event) => {
       mainWindow?.webContents.send('strategy:rolled', event);
+      persistCurrentStrategyState();
     });
 
     await strategy.initialize();
     persistCurrentStrategyState();
     return { success: true };
   } catch (error) {
-    throw new Error(`Initialization failed: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(
+      `Initialization failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 });
 
@@ -356,45 +428,34 @@ ipcMain.handle('strategy:getMetrics', async () => {
   return strategy.getMetrics();
 });
 
-/**
- * Fetch account profile (name/email) and available balance.
- * Accepts optional credentials so it works both before and after strategy init.
- */
-ipcMain.handle('account:getInfo', async (_event, params?: { apiKey: string; apiSecret: string; restUrl: string }) => {
-  const cfg = params ?? loadConfig();
-  if (!cfg) throw new Error('No configuration saved. Please save config first.');
-  const api = new DeltaExchangeAPI(cfg.apiKey, cfg.apiSecret, cfg.restUrl);
-  return api.getAccountInfo();
-});
+ipcMain.handle(
+  'account:getInfo',
+  async (_event, params?: { apiKey: string; apiSecret: string; restUrl: string }) => {
+    const cfg = params ?? loadConfig();
+    if (!cfg) throw new Error('No configuration saved. Please save config first.');
+    const api = new DeltaExchangeAPI(cfg.apiKey, cfg.apiSecret, cfg.restUrl);
+    return api.getAccountInfo();
+  },
+);
 
-/**
- * Fetch raw profile + balance responses for debugging field names.
- */
 ipcMain.handle('account:getRawDebug', async () => {
   const cfg = loadConfig();
   if (!cfg) throw new Error('No configuration saved.');
   const api = new DeltaExchangeAPI(cfg.apiKey, cfg.apiSecret, cfg.restUrl);
-  const [profile, balances] = await Promise.all([
-    api.getProfile(),
-    api.getBalance(),
-  ]);
+  const [profile, balances] = await Promise.all([api.getProfile(), api.getBalance()]);
   console.log('[account:getRawDebug] profile:', JSON.stringify(profile));
   console.log('[account:getRawDebug] balances:', JSON.stringify(balances));
   return { profile, balances };
 });
 
-/**
- * Fetch available expiry dates from Delta Exchange using supplied credentials.
- * Accepts credentials directly so it can be called before a strategy session.
- */
-ipcMain.handle('strategy:getExpiries', async (_event, params: { apiKey: string; apiSecret: string; restUrl: string }) => {
-  const api = new DeltaExchangeAPI(params.apiKey, params.apiSecret, params.restUrl);
-  return api.getExpiryDates();
-});
+ipcMain.handle(
+  'strategy:getExpiries',
+  async (_event, params: { apiKey: string; apiSecret: string; restUrl: string }) => {
+    const api = new DeltaExchangeAPI(params.apiKey, params.apiSecret, params.restUrl);
+    return api.getExpiryDates();
+  },
+);
 
-/**
- * Place a one-off manual order — strictly in PAPER mode until live execution is authorized.
- */
 ipcMain.handle('strategy:placeManualOrder', async (_event, params: ManualOrderParams) => {
   const config = loadConfig();
   if (!config) throw new Error('No configuration saved. Please save config first.');
@@ -426,7 +487,6 @@ ipcMain.handle('app:quit', async () => {
   return { success: true };
 });
 
-// App lifecycle
 app.on('ready', () => {
   createWindow();
   createTray();
@@ -434,7 +494,6 @@ app.on('ready', () => {
 
 app.on('window-all-closed', () => {
   // Keep app alive in background after all windows are hidden/closed.
-  // Quitting is handled explicitly from tray/menu Exit.
 });
 
 app.on('activate', () => {

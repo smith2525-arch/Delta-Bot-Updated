@@ -6,6 +6,11 @@ import '../styles/AlgoPanel.css';
 const fmt = (n: number, decimals = 2) =>
   n.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 
+const fmtPnl = (n: number) => {
+  const decimals = n !== 0 && Math.abs(n) < 1 ? 4 : 2;
+  return `${n >= 0 ? '+' : ''}$${fmt(n, decimals)}`;
+};
+
 const fmtTime = (iso?: string) => {
   if (!iso) return '—';
   return new Date(iso).toLocaleTimeString();
@@ -164,6 +169,11 @@ export const AlgoPanel: React.FC = () => {
           </span>
           {actual?.entryPrice !== undefined && (
             <span className="ap-leg-entry">@${fmt(actual.entryPrice)}</span>
+          )}
+          {actual?.pnl !== undefined && (
+            <span className={`ap-leg-pnl ${actual.pnl >= 0 ? 'profit' : 'loss'}`}>
+              {fmtPnl(actual.pnl)}
+            </span>
           )}
         </span>
       </div>
@@ -332,7 +342,13 @@ export const AlgoPanel: React.FC = () => {
         <div className="ap-stat">
           <span className="ap-stat-label">Paper P&amp;L</span>
           <span className={`ap-stat-value ${totalPnL >= 0 ? 'profit' : 'loss'}`}>
-            {totalPnL >= 0 ? '+' : ''}${fmt(totalPnL)}
+            {fmtPnl(totalPnL)}
+          </span>
+          <span className="ap-stat-sub">
+            R: {fmtPnl(realizedPnL)} · U:{' '}
+            <span className={unrealizedPnL >= 0 ? 'profit' : 'loss'}>
+              {fmtPnl(unrealizedPnL)}
+            </span>
           </span>
         </div>
       </div>
