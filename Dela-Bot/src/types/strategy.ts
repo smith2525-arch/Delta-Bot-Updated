@@ -1,4 +1,4 @@
-export type ExecutionMode = 'PAPER';
+export type ExecutionMode = 'PAPER' | 'LIVE';
 
 export interface OptionLeg {
   id: string;
@@ -168,9 +168,10 @@ export interface StrategyConfig {
   adjustmentMovement?: number; // Default 400 (editable)
   adjustmentStrikeSpacing?: number; // Default 400 (editable)
   initialStraddleCount?: number; // Default 5 (editable odd integer >= 1)
-  executionMode?: ExecutionMode; // Locked to 'PAPER'
-  strikeFallbackMap?: Record<string, number>; // Explicit client-approved fallback mappings only
+  executionMode?: ExecutionMode; // 'PAPER' (default) or 'LIVE'
+  strikeFallbackMap?: Record<string, number>; // Explicit client-approved fallback mappings
   workbookPath?: string; // Optional custom path to client-reviewed .xlsx workbook
+  maxOpenLegs?: number; // Optional cap on total open legs (safety limit in LIVE mode)
 
   // Legacy / shared fields preserved for compatibility
   numLegsPerSide?: number;

@@ -22,7 +22,7 @@ export const App: React.FC = () => {
     <div className="app-container">
       <header className="app-header">
         <div className="header-content">
-          <h1>Delta Bot — BTCUSD Dynamic Short-Straddle Ladder (PAPER)</h1>
+          <h1>Delta Bot — BTCUSD Dynamic Short-Straddle Ladder</h1>
           <div className="header-actions">
             <button
               className="config-btn"

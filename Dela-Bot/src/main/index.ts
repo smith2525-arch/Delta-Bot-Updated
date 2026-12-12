@@ -236,7 +236,7 @@ async function createTray(): Promise<void> {
       // Fallback to empty NativeImage if executable icon extraction fails in dev
     }
     tray = new Tray(icon);
-    tray.setToolTip('Delta Bot is running in background (PAPER Mode)');
+    tray.setToolTip('Delta Bot is running in background');
     tray.setContextMenu(
       Menu.buildFromTemplate([
         {
@@ -459,27 +459,59 @@ ipcMain.handle(
 ipcMain.handle('strategy:placeManualOrder', async (_event, params: ManualOrderParams) => {
   const config = loadConfig();
   if (!config) throw new Error('No configuration saved. Please save config first.');
-  if (config.executionMode !== 'PAPER') {
-    throw new Error('Live execution is disabled — executionMode must be PAPER.');
+
+  if (config.executionMode !== 'LIVE') {
+    const simPrice = params.orderType === 'LIMIT' ? (params.price ?? 0) : 100;
+    const paperOrder = {
+      id: generateOrderId(),
+      state: 'closed',
+      order_status: 'FILLED',
+      average_fill_price: simPrice,
+      average_price: simPrice,
+      filled_quantity: params.quantity,
+      side: params.side,
+    };
+
+    mainWindow?.webContents.send(
+      'strategy:log',
+      `[Manual][PAPER] ${params.side} ${params.legType} @${params.strike} qty=${params.quantity} → simulated order ${paperOrder.id}`,
+    );
+
+    return paperOrder;
   }
 
-  const simPrice = params.orderType === 'LIMIT' ? (params.price ?? 0) : 100;
-  const paperOrder = {
-    id: generateOrderId(),
-    state: 'closed',
-    order_status: 'FILLED',
-    average_fill_price: simPrice,
-    average_price: simPrice,
-    filled_quantity: params.quantity,
-    side: params.side,
-  };
+  // LIVE mode manual order execution
+  const api = new DeltaExchangeAPI(config.apiKey, config.apiSecret, config.restUrl);
+  try {
+    await api.getBalance();
+  } catch (authErr) {
+    const msg = authErr instanceof Error ? authErr.message : String(authErr);
+    throw new Error(
+      `Credential check failed: ${msg}. Verify your API key, secret and environment in Settings.`,
+    );
+  }
+
+  const expiryDate = params.expiryDate ?? config.expiryDate;
+  const productId = await api.findProductId(params.strike, params.legType, expiryDate);
+  if (!productId) {
+    const expiryNote = expiryDate ? ` expiry=${expiryDate}` : '';
+    throw new Error(`No live product found for ${params.legType} @${params.strike}${expiryNote}`);
+  }
+
+  const order = await api.placeOrder(
+    productId,
+    params.side,
+    params.quantity,
+    params.price ?? 0,
+    params.orderType,
+  );
 
   mainWindow?.webContents.send(
     'strategy:log',
-    `[Manual][PAPER] ${params.side} ${params.legType} @${params.strike} qty=${params.quantity} → simulated order ${paperOrder.id}`,
+    `[Manual][LIVE] ${params.side} ${params.legType} @${params.strike} qty=${params.quantity} → order ${order.id}`,
   );
 
-  return paperOrder;
+  return order;
 });
 
 ipcMain.handle('app:quit', async () => {

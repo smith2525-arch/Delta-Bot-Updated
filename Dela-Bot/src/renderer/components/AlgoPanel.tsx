@@ -50,8 +50,16 @@ export const AlgoPanel: React.FC = () => {
 
   const [metrics, setMetrics] = useState<any>(null);
   const [balanceRefreshing, setBalanceRefreshing] = useState(false);
+  const [confirmStartLive, setConfirmStartLive] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const confirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startConfirmTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const execMode = state?.executionMode ?? config?.executionMode ?? 'PAPER';
+  const isLiveMode = execMode === 'LIVE';
+  const isTestnet =
+    (config?.restUrl ?? '').includes('testnet') ||
+    (config?.restUrl ?? '').includes('testnet.deltaex');
 
   const handleRefreshBalance = async () => {
     setBalanceRefreshing(true);
@@ -78,6 +86,30 @@ export const AlgoPanel: React.FC = () => {
     const id = setInterval(poll, 2000);
     return () => clearInterval(id);
   }, [state?.isActive]);
+
+  const handleStartClick = () => {
+    if (!isLiveMode) {
+      startStrategy().catch(() => {});
+      return;
+    }
+    setConfirmStartLive(true);
+    startConfirmTimer.current = setTimeout(() => setConfirmStartLive(false), 6000);
+  };
+
+  const doStartLive = async () => {
+    if (startConfirmTimer.current) clearTimeout(startConfirmTimer.current);
+    setConfirmStartLive(false);
+    try {
+      await startStrategy();
+    } catch {
+      /* logged in store */
+    }
+  };
+
+  const cancelStartLive = () => {
+    if (startConfirmTimer.current) clearTimeout(startConfirmTimer.current);
+    setConfirmStartLive(false);
+  };
 
   const requestStop = () => {
     setConfirmStop(true);
@@ -113,7 +145,6 @@ export const AlgoPanel: React.FC = () => {
   );
   const expectedPositions = state?.expectedPositions ?? [];
 
-  // Build vertical descending strike ladder combining expected + actual open positions
   const ladderRows = useMemo<VerticalStrikeRow[]>(() => {
     const strikes = new Set<number>();
     for (const e of expectedPositions) strikes.add(e.strikePrice);
@@ -180,6 +211,12 @@ export const AlgoPanel: React.FC = () => {
     );
   };
 
+  const badgeLabel = !isLiveMode
+    ? 'PAPER MODE'
+    : isTestnet
+      ? 'LIVE · TESTNET'
+      : 'LIVE · PRODUCTION';
+
   return (
     <div className="algo-panel">
       {/* ── TOP HEADER ─────────────────────────────────────────────────────── */}
@@ -191,7 +228,9 @@ export const AlgoPanel: React.FC = () => {
           </div>
           <div className="ap-title-block">
             <span className="ap-title">Dynamic Short-Straddle Ladder</span>
-            <span className="ap-subtitle">{config?.symbol ?? 'BTCUSD'} · PAPER Execution</span>
+            <span className="ap-subtitle">
+              {config?.symbol ?? 'BTCUSD'} · {execMode} Execution
+            </span>
           </div>
         </div>
         <div className="ap-header-right">
@@ -217,7 +256,9 @@ export const AlgoPanel: React.FC = () => {
               </div>
             </div>
           )}
-          <span className="ap-env-badge testnet">PAPER MODE</span>
+          <span className={`ap-env-badge ${isLiveMode && !isTestnet ? 'live' : 'testnet'}`}>
+            {badgeLabel}
+          </span>
           {config?.expiryDate && (
             <span className="ap-expiry-badge">Expiry: {config.expiryDate}</span>
           )}
@@ -226,15 +267,29 @@ export const AlgoPanel: React.FC = () => {
 
       {/* ── CONTROL BAR ─────────────────────────────────────────────────────── */}
       <div className="ap-controls">
-        {!isActive && (
+        {!isActive && !confirmStartLive && (
           <button
             className="ap-btn ap-btn-start"
-            onClick={() => startStrategy().catch(() => {})}
+            onClick={handleStartClick}
             disabled={isLoading || !state?.isInitialized}
           >
             <span className="ap-btn-icon">▶</span>
-            START PAPER
+            {isLiveMode ? 'START LIVE' : 'START PAPER'}
           </button>
+        )}
+
+        {!isActive && confirmStartLive && (
+          <div className="ap-confirm-stop">
+            <span className="ap-confirm-label">
+              Place REAL MARKET orders on {isTestnet ? 'Testnet' : 'LIVE Production'}?
+            </span>
+            <button className="ap-btn ap-btn-start" onClick={doStartLive}>
+              YES, START LIVE
+            </button>
+            <button className="ap-btn ap-btn-cancel" onClick={cancelStartLive}>
+              Cancel
+            </button>
+          </div>
         )}
 
         {isActive && status === 'ROLLING' && (
@@ -267,7 +322,7 @@ export const AlgoPanel: React.FC = () => {
         )}
         {isActive && confirmStop && (
           <div className="ap-confirm-stop">
-            <span className="ap-confirm-label">Close all PAPER positions?</span>
+            <span className="ap-confirm-label">Close all {execMode} positions?</span>
             <button className="ap-btn ap-btn-stop-confirm" onClick={doStop}>
               YES, STOP
             </button>
@@ -340,7 +395,7 @@ export const AlgoPanel: React.FC = () => {
         </div>
         <div className="ap-stat-divider" />
         <div className="ap-stat">
-          <span className="ap-stat-label">Paper P&amp;L</span>
+          <span className="ap-stat-label">{isLiveMode ? 'Total P&L' : 'Paper P&L'}</span>
           <span className={`ap-stat-value ${totalPnL >= 0 ? 'profit' : 'loss'}`}>
             {fmtPnl(totalPnL)}
           </span>
@@ -358,7 +413,7 @@ export const AlgoPanel: React.FC = () => {
         className={`ap-scenario-banner ${state?.activeScenarioApproved === false ? 'unapproved' : 'approved'}`}
       >
         <span className="ap-scenario-tag">
-          {state?.activeScenarioApproved === false ? 'GATED / NO ORDERS' : 'ACTIVE SCENARIO'}
+          {state?.activeScenarioApproved === false ? 'PAUSED / GATED' : 'ACTIVE SCENARIO'}
         </span>
         <span className="ap-scenario-name">{state?.activeScenario ?? 'Idle'}</span>
         <span className="ap-scenario-path">
@@ -374,7 +429,9 @@ export const AlgoPanel: React.FC = () => {
             <tbody>
               <tr>
                 <td>Execution</td>
-                <td className="ap-param-testnet">PAPER ONLY</td>
+                <td className={isLiveMode && !isTestnet ? 'ap-param-live' : 'ap-param-testnet'}>
+                  {badgeLabel}
+                </td>
               </tr>
               <tr>
                 <td>Symbol</td>
@@ -404,6 +461,12 @@ export const AlgoPanel: React.FC = () => {
                 <td>Qty / Leg</td>
                 <td>{config?.quantity ?? 1}</td>
               </tr>
+              {config?.maxOpenLegs ? (
+                <tr>
+                  <td>Max Open Legs</td>
+                  <td>{config.maxOpenLegs}</td>
+                </tr>
+              ) : null}
               <tr>
                 <td>Expiry</td>
                 <td>{config?.expiryDate || '(all)'}</td>
@@ -431,7 +494,7 @@ export const AlgoPanel: React.FC = () => {
           </div>
 
           {ladderRows.length === 0 ? (
-            <div className="ap-no-position">No PAPER positions open</div>
+            <div className="ap-no-position">No {execMode} positions open</div>
           ) : (
             <div className="ap-vertical-ladder">
               <div className="ap-vl-header">
@@ -464,7 +527,7 @@ export const AlgoPanel: React.FC = () => {
       {metrics && (
         <div className="ap-metrics">
           <div className="ap-metric">
-            <span className="ap-metric-label">Total Paper Orders</span>
+            <span className="ap-metric-label">Total Orders</span>
             <span className="ap-metric-value">{metrics.totalTrades}</span>
           </div>
           <div className="ap-metric-sep" />

@@ -133,10 +133,12 @@ export const TradesPanel: React.FC = () => {
         </div>
       )}
 
-      {/* ── Active PAPER Positions (Vertical Order) ── */}
+      {/* ── Active Positions (Vertical Order) ── */}
       <div className="tp-section">
         <div className="tp-section-header">
-          <span className="tp-section-title">All Open PAPER Positions (Vertical)</span>
+          <span className="tp-section-title">
+            All Open {state?.executionMode ?? 'PAPER'} Positions (Vertical)
+          </span>
           <span className="tp-section-count">
             {activeLegs.length} open / {(state?.expectedPositions ?? []).length} expected
           </span>

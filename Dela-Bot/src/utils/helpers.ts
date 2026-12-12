@@ -114,6 +114,12 @@ export function normalizeStrategyConfig(raw: Partial<StrategyConfig>): StrategyC
       ? raw.initialStraddleCount
       : 5;
 
+  const executionMode = raw.executionMode === 'LIVE' ? 'LIVE' : 'PAPER';
+  const maxOpenLegs =
+    typeof raw.maxOpenLegs === 'number' && Number.isFinite(raw.maxOpenLegs) && raw.maxOpenLegs > 0
+      ? Math.floor(raw.maxOpenLegs)
+      : undefined;
+
   return {
     apiKey: raw.apiKey?.trim() ?? '',
     apiSecret: raw.apiSecret?.trim() ?? '',
@@ -123,9 +129,10 @@ export function normalizeStrategyConfig(raw: Partial<StrategyConfig>): StrategyC
     adjustmentMovement,
     adjustmentStrikeSpacing,
     initialStraddleCount,
-    executionMode: 'PAPER', // Strictly enforced PAPER mode
+    executionMode,
     strikeFallbackMap: raw.strikeFallbackMap ?? {},
     workbookPath: raw.workbookPath,
+    maxOpenLegs,
     numLegsPerSide: raw.numLegsPerSide ?? Math.max(1, Math.floor((initialStraddleCount - 1) / 2)),
     legSpacing: raw.legSpacing ?? initialStrikeSpacing,
     atmRange: raw.atmRange ?? adjustmentMovement,
@@ -155,8 +162,22 @@ export function validateConfig(config: any): { isValid: boolean; errors: string[
     errors.push('symbol is required and must be a string');
   }
 
-  if (config.executionMode !== undefined && config.executionMode !== 'PAPER') {
-    errors.push('executionMode must be PAPER — live execution is disabled');
+  if (
+    config.executionMode !== undefined &&
+    config.executionMode !== 'PAPER' &&
+    config.executionMode !== 'LIVE'
+  ) {
+    errors.push('executionMode must be PAPER or LIVE');
+  }
+
+  if (config.executionMode === 'LIVE') {
+    if (
+      !config.expiryDate ||
+      typeof config.expiryDate !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(config.expiryDate.trim())
+    ) {
+      errors.push('expiryDate (YYYY-MM-DD) is required when executionMode is LIVE');
+    }
   }
 
   if (config.initialAtm !== undefined && (typeof config.initialAtm !== 'number' || !Number.isFinite(config.initialAtm) || config.initialAtm <= 0)) {

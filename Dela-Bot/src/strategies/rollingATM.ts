@@ -11,6 +11,7 @@ import type {
   IncrementalOrderItem,
   OrderLedgerRecord,
   AdjustmentHistoryEntry,
+  ExecutionMode,
 } from '@types/strategy';
 import {
   generateLegId,
@@ -18,12 +19,12 @@ import {
   buildPositionKey,
   normalizeStrategyConfig,
   retryWithBackoff,
+  delay,
 } from '@utils/helpers';
 import {
   ScenarioBook,
   isReversalStepPath,
   formatStepPathKey,
-  type ParsedLegSpec,
 } from '@strategies/scenarioBook';
 
 // ── Local product record shape returned by Delta Exchange /v2/products ────────
@@ -36,6 +37,25 @@ interface ProductRecord {
   settlement_time?: string; // ISO 8601 expiry timestamp e.g. "2025-01-31T12:00:00.000Z"
   [key: string]: unknown;
 }
+
+interface ExchangePositionRecord {
+  product_id?: number;
+  size?: number | string;
+  entry_price?: number | string;
+  mark_price?: number | string;
+  [key: string]: unknown;
+}
+
+const NON_RETRYABLE_ERROR_PATTERNS = [
+  'insufficient_margin',
+  'out_of_bankruptcy',
+  'no_counterparty',
+  'invalid_api_key',
+  'unauthorized',
+  'bad_schema',
+  '401',
+  '403',
+];
 
 export class RollingATMStrategy extends EventEmitter {
   private readonly config: StrategyConfig;
@@ -73,29 +93,49 @@ export class RollingATMStrategy extends EventEmitter {
 
   constructor(config: StrategyConfig, persistedState: StrategyState | null = null) {
     super();
-    if (config.executionMode !== undefined && config.executionMode !== 'PAPER') {
-      throw new Error('Live execution is disabled — executionMode must be PAPER');
+    if (
+      config.executionMode !== undefined &&
+      config.executionMode !== 'PAPER' &&
+      config.executionMode !== 'LIVE'
+    ) {
+      throw new Error('executionMode must be PAPER or LIVE');
     }
     this.config = normalizeStrategyConfig(config);
-    this.api = new DeltaExchangeAPI(this.config.apiKey, this.config.apiSecret, this.config.restUrl);
+    this.api = new DeltaExchangeAPI(
+      this.config.apiKey,
+      this.config.apiSecret,
+      this.config.restUrl,
+    );
     this.persistedState = persistedState;
     this.scenarioBook = ScenarioBook.loadDefault(this.config.workbookPath);
     this.mapUnderlying = this.deriveBaseUnderlying(this.config.symbol);
     this.state = this.buildInitialState();
   }
 
+  private get mode(): ExecutionMode {
+    return this.config.executionMode === 'LIVE' ? 'LIVE' : 'PAPER';
+  }
+
+  private get isLive(): boolean {
+    return this.mode === 'LIVE';
+  }
+
   private deriveBaseUnderlying(symbol: string): string {
-    const cleaned = (symbol || 'BTCUSD').toUpperCase().replace(/USD[TC]?$|PERP$/, '').replace(/[^A-Z]/g, '');
+    const cleaned = (symbol || 'BTCUSD')
+      .toUpperCase()
+      .replace(/USD[TC]?$|PERP$/, '')
+      .replace(/[^A-Z]/g, '');
     return cleaned || 'BTC';
   }
 
   private buildInitialState(): StrategyState {
     const fixedAtm = this.config.initialAtm ?? 60000;
     const move = this.config.adjustmentMovement ?? 400;
+    const execMode: ExecutionMode = this.config.executionMode === 'LIVE' ? 'LIVE' : 'PAPER';
     return {
       isActive: false,
       isInitialized: false,
-      executionMode: 'PAPER',
+      executionMode: execMode,
       initialAtm: fixedAtm,
       currentPrice: 0,
       lastPrice: 0,
@@ -112,7 +152,7 @@ export class RollingATMStrategy extends EventEmitter {
         up: fixedAtm + move,
         down: fixedAtm - move,
       },
-      activeScenario: 'Idle (PAPER Mode)',
+      activeScenario: `Idle (${execMode} Mode)`,
       activeScenarioApproved: true,
       expectedPositions: [],
       actualPositions: [],
@@ -170,50 +210,78 @@ export class RollingATMStrategy extends EventEmitter {
 
   async initialize(): Promise<void> {
     try {
-      this.assertPaperMode();
       this.updateStatus('INITIALIZING');
-      this.log(`Initializing Dynamic Short-Straddle Ladder [PAPER MODE] | Workbook: ${this.scenarioBook.getSource()}`);
+      this.log(
+        `Initializing Dynamic Short-Straddle Ladder [${this.mode} MODE] | Endpoint: ${this.config.restUrl}`,
+      );
 
-      // Load live option contracts when credentials/network are available so contract
-      // availability and lot sizes match the exchange, while keeping execution strictly PAPER.
+      if (this.isLive && !this.config.expiryDate?.trim()) {
+        throw new Error('LIVE mode requires an explicit Options Expiry Date (YYYY-MM-DD) in Settings.');
+      }
+
+      // 1. Load live option contracts from Delta Exchange
       try {
         const products = (await retryWithBackoff(
           () => this.api.getAvailableOptions(),
-          2,
+          3,
           300,
         )) as ProductRecord[];
         this.log(`Fetched ${products.length} option contracts from exchange`);
         this.buildProductIdMap(products);
-        const ceCount = Array.from(this.productIdMap.keys()).filter((k) => k.endsWith('_CE')).length;
-        const peCount = Array.from(this.productIdMap.keys()).filter((k) => k.endsWith('_PE')).length;
+        const ceCount = Array.from(this.productIdMap.keys()).filter((k) =>
+          k.endsWith('_CE'),
+        ).length;
+        const peCount = Array.from(this.productIdMap.keys()).filter((k) =>
+          k.endsWith('_PE'),
+        ).length;
         this.log(
           `Product map built: ${this.productIdMap.size} contracts (${ceCount} CE, ${peCount} PE) | underlying: "${this.mapUnderlying}" | expiry: "${this.config.expiryDate || 'ALL'}"`,
         );
+
+        if (this.isLive && this.productIdMap.size === 0) {
+          throw new Error(
+            `No live ${this.mapUnderlying} option contracts found for expiry "${this.config.expiryDate}". Select a valid expiry in Settings.`,
+          );
+        }
       } catch (prodErr) {
+        if (this.isLive) {
+          throw prodErr;
+        }
         this.log(
           `⚠ Option chain fetch skipped/unavailable (${this.errMsg(prodErr)}) — running PAPER mode with configured strikes`,
         );
       }
 
-      // Non-blocking credential check (preserves existing authentication check)
+      // 2. Credential & trading permission validation (mandatory in LIVE mode)
       try {
         await this.api.getBalance();
-        this.log('API key authenticated ✓ (execution remains locked to PAPER mode)');
+        this.log(`API key authenticated ✓ (${this.mode} mode)`);
       } catch (authErr) {
+        if (this.isLive) {
+          throw new Error(
+            `LIVE mode authentication failed: ${this.errMsg(authErr)}. Verify API key, secret, Trading permission, and environment URL.`,
+          );
+        }
         this.log(`⚠ Auth note: ${this.errMsg(authErr)} (PAPER mode remains operational)`);
       }
 
-      // Seed live BTC price if reachable; fall back to configured fixed Initial ATM
+      // 3. Fetch live BTC price (mandatory in LIVE mode)
       let price = this.config.initialAtm ?? 60000;
       try {
         price = await this.fetchBTCPrice();
-      } catch {
-        this.log(`Live BTC feed unreachable during init — seeding PAPER price at Initial ATM $${price}`);
+      } catch (priceErr) {
+        if (this.isLive) {
+          throw new Error(`LIVE mode requires a live BTC price feed: ${this.errMsg(priceErr)}`);
+        }
+        this.log(
+          `Live BTC feed unreachable during init — seeding PAPER price at Initial ATM $${price}`,
+        );
       }
       this.cachedBTCPrice = price;
       this.state.currentPrice = price;
       this.state.lastPrice = price;
 
+      // 4. Restore persisted state if valid; in LIVE mode also sync open exchange positions
       const restored = this.restoreFromPersistedState();
       if (!restored) {
         const fixedAtm = this.config.initialAtm ?? 60000;
@@ -229,12 +297,16 @@ export class RollingATMStrategy extends EventEmitter {
         this.state.nextTriggers = { up: fixedAtm + move, down: fixedAtm - move };
       }
 
+      if (this.isLive) {
+        await this.syncLiveExchangePositions();
+      }
+
       this.state.isActive = false;
       this.state.status = 'IDLE';
       this.state.isInitialized = true;
 
       this.log(
-        `Ready [PAPER]. BTC=$${price.toFixed(2)} | Fixed Initial ATM=$${this.state.initialAtm} | ` +
+        `Ready [${this.mode}]. BTC=$${price.toFixed(2)} | Fixed Initial ATM=$${this.state.initialAtm} | ` +
           `Initial Spacing=${this.config.initialStrikeSpacing} | Move=${this.config.adjustmentMovement} | Adj Spacing=${this.config.adjustmentStrikeSpacing}`,
       );
       this.emit('stateChanged', this.getState());
@@ -246,7 +318,6 @@ export class RollingATMStrategy extends EventEmitter {
   }
 
   async start(): Promise<void> {
-    this.assertPaperMode();
     if (!this.state.isInitialized) throw new Error('Strategy not initialized');
     if (this.state.isActive) throw new Error('Strategy already running');
 
@@ -254,9 +325,15 @@ export class RollingATMStrategy extends EventEmitter {
       this.state.isActive = true;
       this.updateStatus('ROLLING');
 
+      if (this.isLive) {
+        await this.syncLiveExchangePositions();
+      }
+
       if (this.hasOpenPosition() && this.state.expectedPositions.length > 0) {
-        this.log('Starting [PAPER] — reconciling recovered portfolio state (no duplicate full-snapshot orders)...');
-        await this.reconcileAndExecutePaper({
+        this.log(
+          `Starting [${this.mode}] — reconciling recovered portfolio state (no duplicate full-snapshot orders)...`,
+        );
+        await this.reconcileAndExecute({
           triggerPrice: this.state.currentPrice || this.state.initialAtm,
           crossedLevel: this.state.lastTriggerLevel,
           direction: 'INITIAL',
@@ -266,7 +343,9 @@ export class RollingATMStrategy extends EventEmitter {
           approved: true,
         });
       } else {
-        this.log('Starting [PAPER] — building initial symmetric short-straddle ladder...');
+        this.log(
+          `Starting [${this.mode}] — building initial symmetric short-straddle ladder...`,
+        );
         await this.placeInitialStructure();
       }
 
@@ -284,7 +363,7 @@ export class RollingATMStrategy extends EventEmitter {
     if (this.state.status === 'IDLE') return;
 
     this.updateStatus('STOPPING');
-    this.log('Stop requested [PAPER] — halting price loop...');
+    this.log(`Stop requested [${this.mode}] — halting price loop...`);
 
     this.stopRequested = true;
     this.state.isActive = false;
@@ -311,25 +390,31 @@ export class RollingATMStrategy extends EventEmitter {
         setTimeout(() => {
           clearInterval(poll);
           resolve();
-        }, 5_000);
+        }, 10_000);
       });
     }
 
     try {
       if (this.hasOpenPosition()) {
-        this.log('Closing all open PAPER positions...');
-        await this.closeAllOpenPaperLegs();
+        this.log(`Closing all open ${this.mode} positions...`);
+        if (this.isLive) {
+          await this.closeAllOpenLiveLegs();
+        } else {
+          await this.closeAllOpenPaperLegs();
+        }
       }
-      this.state.position = null;
-      this.state.expectedPositions = [];
+      if (!this.hasOpenPosition()) {
+        this.state.position = null;
+        this.state.expectedPositions = [];
+      }
     } catch (error) {
-      this.addError('Paper position close during stop failed: ' + this.errMsg(error));
+      this.addError(`Position close during stop failed: ${this.errMsg(error)}`);
     }
 
     this.stopRequested = false;
     this.updateStatus('IDLE');
-    this.state.activeScenario = 'Stopped (PAPER Mode)';
-    this.log('Stopped [PAPER]');
+    this.state.activeScenario = `Stopped (${this.mode} Mode)`;
+    this.log(`Stopped [${this.mode}]`);
     this.emit('stateChanged', this.getState());
   }
 
@@ -337,7 +422,7 @@ export class RollingATMStrategy extends EventEmitter {
     if (this.state.status !== 'ROLLING') return;
     this.isPaused = true;
     this.updateStatus('PAUSED');
-    this.log('Paused — trigger processing suspended, PAPER positions intact');
+    this.log(`Paused — trigger processing suspended, ${this.mode} positions intact`);
     this.emit('stateChanged', this.getState());
   }
 
@@ -345,19 +430,13 @@ export class RollingATMStrategy extends EventEmitter {
     if (this.state.status !== 'PAUSED') return;
     this.isPaused = false;
     this.updateStatus('ROLLING');
-    this.log('Resumed — trigger monitoring active [PAPER]');
+    this.log(`Resumed — trigger monitoring active [${this.mode}]`);
     this.emit('stateChanged', this.getState());
   }
 
   // ── Core Strategy: Initial Ladder, Multi-Level Triggers, Reversals ─────────
 
-  /**
-   * Build and reconcile the initial symmetric short-straddle ladder around fixed `initialAtm`.
-   * Default: 5 straddles spaced by 800 pts around 60,000 =>
-   *   61,600, 60,800, 60,000, 59,200, 58,400 (CE SELL + PE SELL at each = 10 legs).
-   */
   public async placeInitialStructure(): Promise<void> {
-    this.assertPaperMode();
     const fixedAtm = this.config.initialAtm ?? 60000;
     const count = this.config.initialStraddleCount ?? 5;
     const spacing = this.config.initialStrikeSpacing ?? 800;
@@ -388,11 +467,16 @@ export class RollingATMStrategy extends EventEmitter {
       const resolved = this.resolveListedStraddleStrike(
         rawStrike,
         rawStrike > fixedAtm ? 'UP' : rawStrike < fixedAtm ? 'DOWN' : 'NEAREST',
+        true, // allow matching pre-existing synced actual positions during initial ladder build
       );
-      const strikePrice = resolved ?? rawStrike;
+      if (resolved === null) {
+        throw new Error(
+          `Unable to resolve an unoccupied listed straddle strike near ${rawStrike} on expiry "${this.config.expiryDate || 'ALL'}"`,
+        );
+      }
       for (const legType of ['CE', 'PE'] as const) {
         this.state.expectedPositions.push(
-          this.createTargetLeg(rawStrike, strikePrice, legType, 'SELL'),
+          this.createTargetLeg(rawStrike, resolved, legType, 'SELL'),
         );
       }
     }
@@ -402,7 +486,7 @@ export class RollingATMStrategy extends EventEmitter {
     this.state.activeScenario = scenarioName;
     this.state.activeScenarioApproved = true;
 
-    await this.reconcileAndExecutePaper({
+    await this.reconcileAndExecute({
       triggerPrice: this.state.currentPrice || fixedAtm,
       crossedLevel: fixedAtm,
       direction: 'INITIAL',
@@ -413,21 +497,7 @@ export class RollingATMStrategy extends EventEmitter {
     });
   }
 
-  /**
-   * Deterministic price evaluation entrypoint.
-   * Processes 0, 1, or multiple newly crossed `adjustmentMovement` (400-pt) levels
-   * sequentially in a single tick without requiring intermediate price ticks.
-   *
-   * Unified directional rule (continuations AND reversals):
-   *   - Price moves UP   => add CE SELL + PE SELL in the UP direction (starting at
-   *     crossedLevel + wingOffset, stepping +adjustmentStrikeSpacing if already open,
-   *     and resolving to nearest available strike if unlisted on exchange).
-   *   - Price moves DOWN => add CE SELL + PE SELL in the DOWN direction (starting at
-   *     crossedLevel - wingOffset, stepping -adjustmentStrikeSpacing if already open,
-   *     and resolving to nearest available strike if unlisted on exchange).
-   */
   public async processPriceTick(price: number): Promise<void> {
-    this.assertPaperMode();
     if (!this.state.isActive || this.stopRequested || this.isPaused) return;
     if (!Number.isFinite(price) || price <= 0) return;
 
@@ -467,6 +537,15 @@ export class RollingATMStrategy extends EventEmitter {
 
       const isReversal = hadPriorReversal || hadOppositeExcursion || insidePriorBoundary;
 
+      const selection = this.selectNextStraddleStrike(crossedLevel, stepDir);
+      if (selection.resolvedStrike === null) {
+        const msg = `[${this.mode}] No unoccupied listed straddle strikes available for ${stepDir} move @${crossedLevel} — pausing strategy`;
+        this.addError(msg);
+        this.isPaused = true;
+        this.updateStatus('PAUSED');
+        break;
+      }
+
       // Commit trigger history for this newly crossed level
       currentRef = crossedLevel;
       this.state.lastTriggerLevel = crossedLevel;
@@ -483,10 +562,7 @@ export class RollingATMStrategy extends EventEmitter {
         down: crossedLevel - move,
       };
 
-      const { requestedStrike, resolvedStrike } = this.selectNextStraddleStrike(
-        crossedLevel,
-        stepDir,
-      );
+      const { requestedStrike, resolvedStrike } = selection;
 
       for (const legType of ['CE', 'PE'] as const) {
         const targetLeg = this.createTargetLeg(requestedStrike, resolvedStrike, legType, 'SELL');
@@ -510,7 +586,7 @@ export class RollingATMStrategy extends EventEmitter {
       this.state.activeScenario = scenarioName;
       this.state.activeScenarioApproved = true;
 
-      await this.reconcileAndExecutePaper({
+      await this.reconcileAndExecute({
         triggerPrice: price,
         crossedLevel,
         direction: stepDir,
@@ -532,19 +608,10 @@ export class RollingATMStrategy extends EventEmitter {
     }
   }
 
-  /**
-   * Select the next target straddle strike in the direction of the price move:
-   *   1. Start at `crossedLevel ± wingOffset` (where wingOffset = ((count - 1)/2) * initialStrikeSpacing,
-   *      e.g. 2 * 800 = 1600).
-   *   2. If that strike already has a straddle in expected/actual positions, step outward
-   *      in the move direction by `adjustmentStrikeSpacing` (e.g. ±400) until unoccupied.
-   *   3. If live exchange option chain is loaded and that strike is unlisted, apply explicit
-   *      `strikeFallbackMap` or select the nearest listed unoccupied straddle strike.
-   */
   private selectNextStraddleStrike(
     crossedLevel: number,
     stepDir: 'UP' | 'DOWN',
-  ): { requestedStrike: number; resolvedStrike: number } {
+  ): { requestedStrike: number; resolvedStrike: number | null } {
     const count = this.config.initialStraddleCount ?? 5;
     const initSpacing = this.config.initialStrikeSpacing ?? 800;
     const adjSpacing = this.config.adjustmentStrikeSpacing ?? 400;
@@ -563,21 +630,22 @@ export class RollingATMStrategy extends EventEmitter {
       safety++;
     }
 
-    const resolved = this.resolveListedStraddleStrike(candidate, stepDir) ?? candidate;
+    const resolved = this.resolveListedStraddleStrike(candidate, stepDir);
     return { requestedStrike: candidate, resolvedStrike: resolved };
   }
 
-  private isStrikeOccupied(strike: number): boolean {
+  private isStrikeOccupied(strike: number, allowExistingActual = false): boolean {
     const inExpected = this.state.expectedPositions.some(
       (p) => p.strikePrice === strike || p.requestedStrike === strike,
     );
     if (inExpected) return true;
+    if (allowExistingActual) return false;
     return this.state.actualPositions.some(
       (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED' && l.strikePrice === strike,
     );
   }
 
-  private getListedUnoccupiedStraddleStrikes(): number[] {
+  private getListedUnoccupiedStraddleStrikes(allowExistingActual = false): number[] {
     const prefix = this.mapUnderlying + '_';
     const ceStrikes = new Set<number>();
     const peStrikes = new Set<number>();
@@ -595,7 +663,7 @@ export class RollingATMStrategy extends EventEmitter {
 
     const both: number[] = [];
     for (const s of ceStrikes) {
-      if (peStrikes.has(s) && !this.isStrikeOccupied(s)) {
+      if (peStrikes.has(s) && !this.isStrikeOccupied(s, allowExistingActual)) {
         both.push(s);
       }
     }
@@ -604,27 +672,67 @@ export class RollingATMStrategy extends EventEmitter {
 
   private resolveListedStraddleStrike(
     requestedStrike: number,
-    _preferredDir: 'UP' | 'DOWN' | 'NEAREST',
+    preferredDir: 'UP' | 'DOWN' | 'NEAREST',
+    allowExistingActual = false,
   ): number | null {
-    // 1. Honor explicit user-configured strikeFallbackMap override first (if unoccupied)
     const explicit = this.resolveConfiguredFallbackStrike(requestedStrike);
-    if (explicit !== null && !this.isStrikeOccupied(explicit)) {
+
+    // ── PAPER mode: preserve exact mathematical strikes unless explicit fallback set ──
+    if (!this.isLive) {
+      if (explicit !== null && !this.isStrikeOccupied(explicit, allowExistingActual)) {
+        this.log(
+          `[Strike Fallback][PAPER] ${requestedStrike} mapped via configured fallback -> ${explicit}`,
+        );
+        return explicit;
+      }
+      return requestedStrike;
+    }
+
+    // ── LIVE mode: must resolve to a real unoccupied listed straddle on Delta Exchange ──
+    if (
+      explicit !== null &&
+      !this.isStrikeOccupied(explicit, allowExistingActual) &&
+      this.getProductId(explicit, 'CE') !== null &&
+      this.getProductId(explicit, 'PE') !== null
+    ) {
       this.log(
-        `[Strike Fallback] ${requestedStrike} mapped via configured fallback -> ${explicit}`,
+        `[Strike Fallback][LIVE] ${requestedStrike} mapped via configured fallback -> ${explicit}`,
       );
       return explicit;
     }
 
-    // 2. In PAPER mode, always preserve the exact configured mathematical ladder strike
-    //    (e.g. 47600, 48400, 61600) rather than snapping to Delta's 500/1000-pt listed grid.
-    if (this.config.executionMode === 'PAPER') {
+    if (
+      !this.isStrikeOccupied(requestedStrike, allowExistingActual) &&
+      this.getProductId(requestedStrike, 'CE') !== null &&
+      this.getProductId(requestedStrike, 'PE') !== null
+    ) {
       return requestedStrike;
     }
 
-    return requestedStrike;
+    const available = this.getListedUnoccupiedStraddleStrikes(allowExistingActual);
+    if (available.length === 0) return null;
+
+    let chosen: number | undefined;
+    if (preferredDir === 'UP') {
+      chosen = available.find((s) => s >= requestedStrike);
+    } else if (preferredDir === 'DOWN') {
+      const below = available.filter((s) => s <= requestedStrike);
+      chosen = below.length > 0 ? below[below.length - 1] : undefined;
+    }
+
+    if (chosen === undefined) {
+      chosen = available.reduce((best, cur) =>
+        Math.abs(cur - requestedStrike) < Math.abs(best - requestedStrike) ? cur : best,
+      );
+    }
+
+    this.log(
+      `[Strike Snap][LIVE] Requested @${requestedStrike} not listed on expiry "${this.config.expiryDate}" — snapped to nearest listed unoccupied straddle @${chosen}`,
+    );
+    return chosen;
   }
 
-  // ── Section 8: Target-vs-Actual Reconciliation & PAPER Execution ───────────
+  // ── Target-vs-Actual Reconciliation & Dual Execution (PAPER / LIVE) ────────
 
   private createTargetLeg(
     requestedStrike: number,
@@ -648,10 +756,6 @@ export class RollingATMStrategy extends EventEmitter {
     };
   }
 
-  /**
-   * Returns a substitute strike ONLY if explicitly configured in `config.strikeFallbackMap`.
-   * Automatic nearest-strike guessing is intentionally prohibited per Section 8.
-   */
   private resolveConfiguredFallbackStrike(requestedStrike: number): number | null {
     const map = this.config.strikeFallbackMap;
     if (!map) return null;
@@ -662,15 +766,9 @@ export class RollingATMStrategy extends EventEmitter {
     return null;
   }
 
-  /**
-   * Compute incremental missing orders by comparing expectedPositions against
-   * actualPositions + pendingOrders. Never re-submits already-open legs.
-   */
-  public previewIncrementalOrders(expected: TargetPositionLeg[] = this.state.expectedPositions): IncrementalOrderItem[] {
-    // Aggregate expected quantities by canonical key.
-    // Note: if two requested strikes map to the same fallback strike without explicit
-    // stacking authorization, we cap at single-leg quantity per unique key to avoid
-    // inventing duplicate-strike stacking (Section 12).
+  public previewIncrementalOrders(
+    expected: TargetPositionLeg[] = this.state.expectedPositions,
+  ): IncrementalOrderItem[] {
     const expectedMap = new Map<string, TargetPositionLeg>();
     for (const exp of expected) {
       if (!expectedMap.has(exp.key)) {
@@ -678,7 +776,6 @@ export class RollingATMStrategy extends EventEmitter {
       }
     }
 
-    // Aggregate actual open + pending quantities per canonical key
     const coveredQtyByKey = new Map<string, number>();
     for (const leg of this.state.actualPositions) {
       if (leg.status === 'CLOSED' || leg.status === 'CANCELLED') continue;
@@ -696,7 +793,10 @@ export class RollingATMStrategy extends EventEmitter {
 
     for (const pending of this.state.pendingOrders) {
       if (pending.status === 'PENDING' || pending.status === 'INTENDED') {
-        coveredQtyByKey.set(pending.key, (coveredQtyByKey.get(pending.key) ?? 0) + pending.quantity);
+        coveredQtyByKey.set(
+          pending.key,
+          (coveredQtyByKey.get(pending.key) ?? 0) + pending.quantity,
+        );
       }
     }
 
@@ -722,7 +822,7 @@ export class RollingATMStrategy extends EventEmitter {
     return preview;
   }
 
-  private async reconcileAndExecutePaper(context: {
+  private async reconcileAndExecute(context: {
     triggerPrice: number;
     crossedLevel: number;
     direction: 'INITIAL' | 'UP' | 'DOWN';
@@ -731,22 +831,65 @@ export class RollingATMStrategy extends EventEmitter {
     scenarioName: string;
     approved: boolean;
   }): Promise<void> {
-    this.assertPaperMode();
-
     const preview = this.previewIncrementalOrders(this.state.expectedPositions);
+
+    if (preview.length === 0) {
+      this.log(
+        `[Reconcile][${this.mode}] ${context.scenarioName}: 0 incremental orders needed (portfolio aligned)`,
+      );
+      this.recordAdjustmentHistory(context, [], [], []);
+      return;
+    }
+
+    // Optional Max Open Legs cap check
+    if (this.config.maxOpenLegs && this.config.maxOpenLegs > 0) {
+      const currentOpen = this.state.actualPositions.filter(
+        (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED',
+      ).length;
+      if (currentOpen + preview.length > this.config.maxOpenLegs) {
+        const capMsg = `Max Open Legs limit (${this.config.maxOpenLegs}) reached (${currentOpen} open + ${preview.length} requested) — pausing strategy`;
+        this.addError(capMsg);
+        this.isPaused = true;
+        this.updateStatus('PAUSED');
+        // Roll back newly appended expected legs that were not placed
+        const previewKeys = new Set(preview.map((p) => p.key));
+        this.state.expectedPositions = this.state.expectedPositions.filter(
+          (e) => !previewKeys.has(e.key),
+        );
+        this.recordAdjustmentHistory(context, preview, [], [capMsg]);
+        return;
+      }
+    }
+
+    const previewDesc = preview
+      .map((i) => `${i.side} ${i.quantity}x ${i.strikePrice} ${i.legType}`)
+      .join(', ');
+    this.log(
+      `[Preview][${this.mode}] ${context.scenarioName}: ${preview.length} incremental order(s) -> ${previewDesc}`,
+    );
+
+    if (this.isLive) {
+      await this.executeLivePreview(context, preview);
+    } else {
+      await this.executePaperPreview(context, preview);
+    }
+  }
+
+  private async executePaperPreview(
+    context: {
+      triggerPrice: number;
+      crossedLevel: number;
+      direction: 'INITIAL' | 'UP' | 'DOWN';
+      isReversal: boolean;
+      scenarioId: string;
+      scenarioName: string;
+      approved: boolean;
+    },
+    preview: IncrementalOrderItem[],
+  ): Promise<void> {
     const submittedOrderIds: string[] = [];
     const rejectedReasons: string[] = [];
 
-    if (preview.length === 0) {
-      this.log(`[Reconcile] ${context.scenarioName}: 0 incremental orders needed (portfolio already aligned)`);
-    } else {
-      const previewDesc = preview
-        .map((i) => `${i.side} ${i.quantity}x ${i.strikePrice} ${i.legType}`)
-        .join(', ');
-      this.log(`[Preview][PAPER] ${context.scenarioName}: ${preview.length} incremental order(s) -> ${previewDesc}`);
-    }
-
-    // Best-effort fetch of live option mark prices for any strikes listed on Delta Exchange
     const liveEntryMarks = new Map<number, number>();
     if (this.productIdMap.size > 0 && preview.length > 0) {
       const pids = Array.from(
@@ -761,7 +904,8 @@ export class RollingATMStrategy extends EventEmitter {
           const tickers = await this.api.getTickers(pids);
           for (const t of tickers) {
             const tid = t.product_id !== undefined ? Number(t.product_id) : Number(t.id);
-            const mark = Number(t.mark_price) > 0 ? Number(t.mark_price) : Number(t.last_price);
+            const mark =
+              Number(t.mark_price) > 0 ? Number(t.mark_price) : Number(t.last_price);
             if (tid > 0 && mark > 0) liveEntryMarks.set(tid, mark);
           }
         } catch {
@@ -791,8 +935,6 @@ export class RollingATMStrategy extends EventEmitter {
       ledgerRecord.status = 'PENDING';
       this.state.pendingOrders.push(ledgerRecord);
 
-      // Apply explicit strikeFallbackMap if configured; never reject custom mathematical
-      // strikes in PAPER mode even when Delta's live option chain uses 500/1000-pt intervals.
       if (item.requestedStrike === item.strikePrice) {
         const fallback = this.resolveConfiguredFallbackStrike(item.requestedStrike);
         if (fallback !== null && fallback !== item.strikePrice) {
@@ -814,7 +956,9 @@ export class RollingATMStrategy extends EventEmitter {
             const dupMsg = `Fallback strike ${fallback} ${item.legType} already open — skipping duplicate order`;
             ledgerRecord.status = 'REJECTED';
             ledgerRecord.reason = dupMsg;
-            this.state.pendingOrders = this.state.pendingOrders.filter((o) => o.orderId !== orderId);
+            this.state.pendingOrders = this.state.pendingOrders.filter(
+              (o) => o.orderId !== orderId,
+            );
             this.state.rejectedOrders.push(ledgerRecord);
             rejectedReasons.push(dupMsg);
             this.log(`[PAPER Skip] ${dupMsg}`);
@@ -823,7 +967,6 @@ export class RollingATMStrategy extends EventEmitter {
         }
       }
 
-      // Execute simulated PAPER fill (ZERO live exchange orders)
       const lotSize = this.getLotSize(item.strikePrice, item.legType);
       const pid = this.getProductId(item.strikePrice, item.legType);
       const fillPrice =
@@ -863,8 +1006,510 @@ export class RollingATMStrategy extends EventEmitter {
     }
 
     this.syncLegacyPositionMirror();
+    this.recordAdjustmentHistory(context, preview, submittedOrderIds, rejectedReasons);
+  }
 
-    // Final post-execution reconciliation check
+  /**
+   * Execute incremental orders on LIVE Delta Exchange using MARKET orders
+   * with Paired Straddle Atomicity:
+   *   - Straddle pairs (CE + PE at the same strike) are dispatched concurrently.
+   *   - If one leg fills and its sibling rejects (e.g. margin or empty orderbook),
+   *     the filled sibling leg is immediately auto-closed via BUY MARKET and the
+   *     strategy pauses so no unhedged single-sided leg stays open.
+   */
+  private async executeLivePreview(
+    context: {
+      triggerPrice: number;
+      crossedLevel: number;
+      direction: 'INITIAL' | 'UP' | 'DOWN';
+      isReversal: boolean;
+      scenarioId: string;
+      scenarioName: string;
+      approved: boolean;
+    },
+    preview: IncrementalOrderItem[],
+  ): Promise<void> {
+    const submittedOrderIds: string[] = [];
+    const rejectedReasons: string[] = [];
+
+    // Group preview items by strikePrice while preserving order
+    const groupsByStrike = new Map<number, IncrementalOrderItem[]>();
+    for (const item of preview) {
+      const existing = groupsByStrike.get(item.strikePrice) ?? [];
+      existing.push(item);
+      groupsByStrike.set(item.strikePrice, existing);
+    }
+
+    for (const [strike, items] of groupsByStrike.entries()) {
+      if (this.stopRequested || this.isPaused) break;
+
+      if (items.length === 2) {
+        const [firstItem, secondItem] = items;
+        const firstPid = this.getProductId(firstItem.strikePrice, firstItem.legType);
+        const secondPid = this.getProductId(secondItem.strikePrice, secondItem.legType);
+
+        if (!firstPid || !secondPid) {
+          const msg = `[LIVE] Missing product_id for straddle @${strike} (CE=${firstPid ?? 'null'}, PE=${secondPid ?? 'null'}) — pausing`;
+          for (const it of items) {
+            this.recordRejectedLiveItem(it, msg);
+          }
+          rejectedReasons.push(msg);
+          this.removeExpectedKeys(items.map((i) => i.key));
+          this.addError(msg);
+          this.isPaused = true;
+          this.updateStatus('PAUSED');
+          break;
+        }
+
+        const [res1, res2] = await Promise.allSettled([
+          this.placeLiveLegOrder(firstItem, firstPid),
+          this.placeLiveLegOrder(secondItem, secondPid),
+        ]);
+
+        if (res1.status === 'fulfilled' && res2.status === 'fulfilled') {
+          for (const leg of [res1.value, res2.value]) {
+            if (leg.orderId) submittedOrderIds.push(leg.orderId);
+          }
+          continue;
+        }
+
+        // Handle half-filled straddle: auto-close the filled sibling leg & pause!
+        if (res1.status === 'fulfilled' && res2.status === 'rejected') {
+          const filledLeg = res1.value;
+          const failMsg = this.errMsg(res2.reason);
+          rejectedReasons.push(`${secondItem.strikePrice} ${secondItem.legType}: ${failMsg}`);
+          this.addError(
+            `[LIVE SAFETY] ${secondItem.legType} @${strike} failed (${failMsg}) — auto-closing sibling ${filledLeg.legType} @${strike} and pausing!`,
+          );
+          await this.closeLiveLeg(filledLeg);
+          this.removeExpectedKeys(items.map((i) => i.key));
+          this.isPaused = true;
+          this.updateStatus('PAUSED');
+          break;
+        }
+
+        if (res2.status === 'fulfilled' && res1.status === 'rejected') {
+          const filledLeg = res2.value;
+          const failMsg = this.errMsg(res1.reason);
+          rejectedReasons.push(`${firstItem.strikePrice} ${firstItem.legType}: ${failMsg}`);
+          this.addError(
+            `[LIVE SAFETY] ${firstItem.legType} @${strike} failed (${failMsg}) — auto-closing sibling ${filledLeg.legType} @${strike} and pausing!`,
+          );
+          await this.closeLiveLeg(filledLeg);
+          this.removeExpectedKeys(items.map((i) => i.key));
+          this.isPaused = true;
+          this.updateStatus('PAUSED');
+          break;
+        }
+
+        // Both rejected
+        if (res1.status === 'rejected' && res2.status === 'rejected') {
+          const msg1 = `${firstItem.strikePrice} ${firstItem.legType}: ${this.errMsg(res1.reason)}`;
+          const msg2 = `${secondItem.strikePrice} ${secondItem.legType}: ${this.errMsg(res2.reason)}`;
+          rejectedReasons.push(msg1, msg2);
+          this.addError(`[LIVE] Both straddle legs @${strike} failed — pausing strategy`);
+          this.removeExpectedKeys(items.map((i) => i.key));
+          this.isPaused = true;
+          this.updateStatus('PAUSED');
+          break;
+        }
+      } else {
+        // Single missing leg (e.g. startup reconciliation)
+        const single = items[0];
+        const pid = this.getProductId(single.strikePrice, single.legType);
+        if (!pid) {
+          const msg = `[LIVE] Missing product_id for ${single.strikePrice} ${single.legType}`;
+          this.recordRejectedLiveItem(single, msg);
+          rejectedReasons.push(msg);
+          this.addError(msg);
+          this.isPaused = true;
+          this.updateStatus('PAUSED');
+          break;
+        }
+        try {
+          const leg = await this.placeLiveLegOrder(single, pid);
+          if (leg.orderId) submittedOrderIds.push(leg.orderId);
+        } catch (err) {
+          const failMsg = `${single.strikePrice} ${single.legType}: ${this.errMsg(err)}`;
+          rejectedReasons.push(failMsg);
+          this.addError(`[LIVE] Order failed (${failMsg}) — pausing strategy`);
+          this.isPaused = true;
+          this.updateStatus('PAUSED');
+          break;
+        }
+      }
+    }
+
+    this.syncLegacyPositionMirror();
+    this.recordAdjustmentHistory(context, preview, submittedOrderIds, rejectedReasons);
+  }
+
+  private removeExpectedKeys(keys: string[]): void {
+    const keySet = new Set(keys);
+    this.state.expectedPositions = this.state.expectedPositions.filter(
+      (e) => !keySet.has(e.key),
+    );
+  }
+
+  private recordRejectedLiveItem(item: IncrementalOrderItem, reason: string): void {
+    const rec: OrderLedgerRecord = {
+      orderId: generateOrderId(),
+      key: item.key,
+      underlying: item.underlying,
+      expiry: item.expiry,
+      requestedStrike: item.requestedStrike,
+      strikePrice: item.strikePrice,
+      legType: item.legType,
+      side: item.side,
+      quantity: item.quantity,
+      executionMode: 'LIVE',
+      status: 'REJECTED',
+      reason,
+      timestamp: new Date().toISOString(),
+    };
+    this.state.orderLedger.push(rec);
+    this.state.rejectedOrders.push(rec);
+  }
+
+  private isNonRetryableExchangeError(err: unknown): boolean {
+    const msg = this.errMsg(err).toLowerCase();
+    return NON_RETRYABLE_ERROR_PATTERNS.some((pat) => msg.includes(pat));
+  }
+
+  private async callExchangeOrderWithRetry<T>(fn: () => Promise<T>): Promise<T> {
+    const maxAttempts = Math.max(1, this.config.maxOrderRetries ?? 3);
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastErr = err;
+        if (this.isNonRetryableExchangeError(err) || attempt === maxAttempts - 1) {
+          throw err;
+        }
+        await delay(200 * Math.pow(2, attempt));
+      }
+    }
+    throw lastErr;
+  }
+
+  private extractFillPrice(r: Record<string, unknown>): number | undefined {
+    for (const k of ['average_fill_price', 'avg_fill_price', 'average_price', 'fill_price']) {
+      const n = Number(r[k]);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return undefined;
+  }
+
+  private fetchLiveFillAsync(orderId: string, onFill: (price: number) => void): void {
+    (async () => {
+      let price: number | undefined;
+      for (let attempt = 0; attempt < 5 && !price; attempt++) {
+        try {
+          await delay(300);
+          const filled = (await this.api.getOrderStatus(orderId)) as unknown as Record<
+            string,
+            unknown
+          >;
+          price = this.extractFillPrice(filled);
+        } catch {
+          /* best-effort */
+        }
+      }
+      if (!price) {
+        try {
+          await delay(1200);
+          const fillsPrice = await this.api.getFillPriceByOrderId(orderId);
+          if (fillsPrice && fillsPrice > 0) price = fillsPrice;
+        } catch {
+          /* best-effort */
+        }
+      }
+      if (price && price > 0) onFill(price);
+    })().catch(() => {});
+  }
+
+  private async placeLiveLegOrder(
+    item: IncrementalOrderItem,
+    productId: number,
+  ): Promise<OptionLeg> {
+    const clientOrderId = `db_${Date.now().toString(36)}_${item.strikePrice}${item.legType}`;
+    const ledgerRecord: OrderLedgerRecord = {
+      orderId: clientOrderId,
+      key: item.key,
+      underlying: item.underlying,
+      expiry: item.expiry,
+      requestedStrike: item.requestedStrike,
+      strikePrice: item.strikePrice,
+      legType: item.legType,
+      side: item.side,
+      quantity: item.quantity,
+      executionMode: 'LIVE',
+      status: 'INTENDED',
+      timestamp: new Date().toISOString(),
+    };
+    this.state.orderLedger.push(ledgerRecord);
+    ledgerRecord.status = 'PENDING';
+    this.state.pendingOrders.push(ledgerRecord);
+
+    try {
+      const order = await this.callExchangeOrderWithRetry(() =>
+        this.api.placeOrder(productId, item.side, item.quantity, 0, 'MARKET', clientOrderId),
+      );
+      const exchangeOrderId = String(order.id);
+      const immediateFill = this.extractFillPrice(order as unknown as Record<string, unknown>);
+      const lotSize = this.getLotSize(item.strikePrice, item.legType);
+
+      ledgerRecord.orderId = exchangeOrderId;
+      ledgerRecord.status = immediateFill ? 'FILLED' : 'PENDING';
+      if (immediateFill) ledgerRecord.fillPrice = immediateFill;
+      this.state.pendingOrders = this.state.pendingOrders.filter(
+        (o) => o !== ledgerRecord,
+      );
+
+      const leg: OptionLeg = {
+        id: generateLegId(),
+        key: item.key,
+        underlying: item.underlying,
+        expiry: item.expiry,
+        requestedStrike: item.requestedStrike,
+        legType: item.legType,
+        strikePrice: item.strikePrice,
+        quantity: item.quantity,
+        contractValue: lotSize,
+        side: item.side,
+        status: immediateFill ? 'FILLED' : 'PLACED',
+        executionMode: 'LIVE',
+        orderId: exchangeOrderId,
+        entryPrice: immediateFill,
+        currentPrice: immediateFill,
+        entryTime: ledgerRecord.timestamp,
+      };
+
+      this.state.actualPositions.push(leg);
+      this.state.trades.push(leg);
+
+      if (!immediateFill) {
+        this.fetchLiveFillAsync(exchangeOrderId, (fillPrice) => {
+          if (leg.status !== 'CLOSED' && leg.status !== 'CANCELLED') {
+            leg.status = 'FILLED';
+          }
+          leg.entryPrice = fillPrice;
+          leg.currentPrice = leg.currentPrice ?? fillPrice;
+          ledgerRecord.status = 'FILLED';
+          ledgerRecord.fillPrice = fillPrice;
+          this.recomputePaperPnLFromCurrentPrices(false);
+          this.emit('stateChanged', this.getState());
+        });
+      }
+
+      this.emit('legPlaced', leg);
+      this.log(
+        `[LIVE ORDER] ${leg.side} ${leg.quantity}x ${leg.strikePrice} ${leg.legType} -> order ${exchangeOrderId}` +
+          (immediateFill ? ` @ $${immediateFill.toFixed(2)}` : ''),
+      );
+      return leg;
+    } catch (err) {
+      const reason = this.errMsg(err);
+      ledgerRecord.status = 'REJECTED';
+      ledgerRecord.reason = reason;
+      this.state.pendingOrders = this.state.pendingOrders.filter((o) => o !== ledgerRecord);
+      this.state.rejectedOrders.push(ledgerRecord);
+      throw err;
+    }
+  }
+
+  private async closeLiveLeg(leg: OptionLeg): Promise<void> {
+    if (leg.status === 'CLOSED' || leg.status === 'CANCELLED') return;
+    const closingSide: 'BUY' | 'SELL' = leg.side === 'SELL' ? 'BUY' : 'SELL';
+    const productId = this.getProductId(leg.strikePrice, leg.legType);
+    if (!productId) {
+      throw new Error(
+        `Cannot close LIVE leg: product_id not found for ${leg.strikePrice} ${leg.legType}`,
+      );
+    }
+
+    const clientOrderId = `dbc_${Date.now().toString(36)}_${leg.strikePrice}${leg.legType}`;
+    const closeOrder = await this.callExchangeOrderWithRetry(() =>
+      this.api.placeOrder(productId, closingSide, leg.quantity, 0, 'MARKET', clientOrderId),
+    );
+
+    const now = new Date().toISOString();
+    const immediateExit = this.extractFillPrice(
+      closeOrder as unknown as Record<string, unknown>,
+    );
+    leg.status = 'CLOSED';
+    leg.exitTime = now;
+
+    const applyExitPrice = (exitPrice: number) => {
+      leg.exitPrice = exitPrice;
+      if (leg.entryPrice && leg.entryPrice > 0 && exitPrice > 0) {
+        const lotValue = leg.contractValue ?? 0.001;
+        leg.pnl =
+          leg.side === 'SELL'
+            ? (leg.entryPrice - exitPrice) * lotValue * leg.quantity
+            : (exitPrice - leg.entryPrice) * lotValue * leg.quantity;
+        this.state.totalPnL += leg.pnl;
+      }
+    };
+
+    if (immediateExit) {
+      applyExitPrice(immediateExit);
+    } else {
+      this.fetchLiveFillAsync(String(closeOrder.id), (exitPrice) => {
+        applyExitPrice(exitPrice);
+        this.emit('stateChanged', this.getState());
+      });
+    }
+
+    this.state.orderLedger.push({
+      orderId: String(closeOrder.id),
+      key:
+        leg.key ??
+        buildPositionKey(
+          this.mapUnderlying,
+          this.config.expiryDate,
+          leg.strikePrice,
+          leg.legType,
+          closingSide,
+        ),
+      underlying: leg.underlying ?? this.mapUnderlying,
+      expiry: leg.expiry ?? (this.config.expiryDate || 'ALL'),
+      requestedStrike: leg.requestedStrike ?? leg.strikePrice,
+      strikePrice: leg.strikePrice,
+      legType: leg.legType,
+      side: closingSide,
+      quantity: leg.quantity,
+      executionMode: 'LIVE',
+      status: 'FILLED',
+      fillPrice: immediateExit,
+      timestamp: now,
+    });
+
+    this.emit('legClosed', leg);
+    this.log(
+      `[LIVE CLOSE] ${closingSide} ${leg.quantity}x ${leg.strikePrice} ${leg.legType} -> order ${closeOrder.id}`,
+    );
+  }
+
+  private async closeAllOpenLiveLegs(): Promise<void> {
+    for (const leg of this.state.actualPositions) {
+      if (leg.status === 'CLOSED' || leg.status === 'CANCELLED') continue;
+      try {
+        await this.closeLiveLeg(leg);
+      } catch (err) {
+        this.addError(
+          `[LIVE] Failed to close ${leg.strikePrice} ${leg.legType}: ${this.errMsg(err)}`,
+        );
+      }
+    }
+    this.recomputePaperPnLFromCurrentPrices(false);
+  }
+
+  /**
+   * Synchronize any open option positions already held on Delta Exchange for the
+   * configured underlying + expiry into `state.actualPositions` so restarts or
+   * pre-existing positions never trigger duplicate orders.
+   */
+  public async syncLiveExchangePositions(): Promise<void> {
+    if (!this.isLive || this.productIdMap.size === 0) return;
+
+    const pidToContract = new Map<number, { strike: number; legType: 'CE' | 'PE' }>();
+    const prefix = this.mapUnderlying + '_';
+    for (const [key, pid] of this.productIdMap.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      if (key.endsWith('_CE')) {
+        const strike = Number(key.slice(prefix.length, key.length - 3));
+        if (!Number.isNaN(strike)) pidToContract.set(pid, { strike, legType: 'CE' });
+      } else if (key.endsWith('_PE')) {
+        const strike = Number(key.slice(prefix.length, key.length - 3));
+        if (!Number.isNaN(strike)) pidToContract.set(pid, { strike, legType: 'PE' });
+      }
+    }
+
+    try {
+      const rawPositions = (await this.api.getPositions()) as ExchangePositionRecord[];
+      if (!Array.isArray(rawPositions)) return;
+
+      let imported = 0;
+      const expiry = this.config.expiryDate?.trim() || 'ALL';
+
+      for (const pos of rawPositions) {
+        const pid = Number(pos.product_id);
+        const size = Number(pos.size ?? 0);
+        if (!pid || !Number.isFinite(size) || size === 0) continue;
+
+        const contract = pidToContract.get(pid);
+        if (!contract) continue;
+
+        const side: 'BUY' | 'SELL' = size < 0 ? 'SELL' : 'BUY';
+        const qty = Math.abs(size);
+        const posKey = buildPositionKey(
+          this.mapUnderlying,
+          expiry,
+          contract.strike,
+          contract.legType,
+          side,
+        );
+
+        const existing = this.state.actualPositions.find(
+          (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED' && l.key === posKey,
+        );
+        const entryPx = Number(pos.entry_price) > 0 ? Number(pos.entry_price) : undefined;
+        const markPx = Number(pos.mark_price) > 0 ? Number(pos.mark_price) : entryPx;
+
+        if (existing) {
+          existing.quantity = qty;
+          if (entryPx) existing.entryPrice = entryPx;
+          if (markPx) existing.currentPrice = markPx;
+        } else {
+          const syncedLeg: OptionLeg = {
+            id: generateLegId(),
+            key: posKey,
+            underlying: this.mapUnderlying,
+            expiry,
+            requestedStrike: contract.strike,
+            legType: contract.legType,
+            strikePrice: contract.strike,
+            quantity: qty,
+            contractValue: this.getLotSize(contract.strike, contract.legType),
+            side,
+            status: 'FILLED',
+            executionMode: 'LIVE',
+            entryPrice: entryPx,
+            currentPrice: markPx,
+            entryTime: new Date().toISOString(),
+          };
+          this.state.actualPositions.push(syncedLeg);
+          this.state.trades.push(syncedLeg);
+          imported++;
+        }
+      }
+
+      if (imported > 0) {
+        this.syncLegacyPositionMirror();
+        this.recomputePaperPnLFromCurrentPrices(false);
+        this.log(`[LIVE SYNC] Imported ${imported} open option position(s) from Delta Exchange`);
+      }
+    } catch (err) {
+      this.log(`[LIVE SYNC] Position sync warning: ${this.errMsg(err)}`);
+    }
+  }
+
+  private recordAdjustmentHistory(
+    context: {
+      triggerPrice: number;
+      crossedLevel: number;
+      direction: 'INITIAL' | 'UP' | 'DOWN';
+      isReversal: boolean;
+      scenarioId: string;
+      scenarioName: string;
+      approved: boolean;
+    },
+    preview: IncrementalOrderItem[],
+    submittedOrderIds: string[],
+    rejectedReasons: string[],
+  ): void {
     const remainingMissing = this.previewIncrementalOrders(this.state.expectedPositions);
     const reconciled = remainingMissing.length === 0 && rejectedReasons.length === 0;
     const openLegsCount = this.state.actualPositions.filter(
@@ -872,7 +1517,7 @@ export class RollingATMStrategy extends EventEmitter {
     ).length;
 
     const reconciliationMessage = reconciled
-      ? `Reconciled OK (${openLegsCount} open PAPER legs match ${this.state.expectedPositions.length} expected)`
+      ? `Reconciled OK (${openLegsCount} open ${this.mode} legs match ${this.state.expectedPositions.length} expected)`
       : `Discrepancy: ${remainingMissing.length} missing leg(s), ${rejectedReasons.length} rejected`;
 
     this.state.adjustmentHistory.push({
@@ -897,15 +1542,12 @@ export class RollingATMStrategy extends EventEmitter {
     const spot = this.state.currentPrice > 0 ? this.state.currentPrice : this.state.initialAtm;
     const intrinsic =
       legType === 'CE' ? Math.max(0, spot - strike) : Math.max(0, strike - spot);
-    // Simple deterministic paper premium estimate (intrinsic + decaying time value)
-    // Replaced with real option mark_price whenever updateMarkPrices() polls tickers.
     const distance = Math.abs(spot - strike);
     const timeValue = Math.max(25, 600 * Math.exp(-distance / 2500));
     return Math.round((intrinsic + timeValue) * 100) / 100;
   }
 
   private async closeAllOpenPaperLegs(): Promise<void> {
-    this.assertPaperMode();
     const now = new Date().toISOString();
     for (const leg of this.state.actualPositions) {
       if (leg.status === 'CLOSED' || leg.status === 'CANCELLED') continue;
@@ -962,12 +1604,10 @@ export class RollingATMStrategy extends EventEmitter {
     });
   }
 
-  /**
-   * Keep `state.position` synchronized from `actualPositions` (sorted descending by strike)
-   * so existing panels and selectors continue working seamlessly alongside the vertical ladder.
-   */
   private syncLegacyPositionMirror(): void {
-    const openOrAll = [...this.state.actualPositions].sort((a, b) => b.strikePrice - a.strikePrice);
+    const openOrAll = [...this.state.actualPositions].sort(
+      (a, b) => b.strikePrice - a.strikePrice,
+    );
     const ceLegs = openOrAll.filter((l) => l.legType === 'CE');
     const peLegs = openOrAll.filter((l) => l.legType === 'PE');
 
@@ -996,12 +1636,6 @@ export class RollingATMStrategy extends EventEmitter {
       (this.config.adjustmentStrikeSpacing ?? 400) === 400 &&
       (this.config.initialStraddleCount ?? 5) === 5
     );
-  }
-
-  private assertPaperMode(): void {
-    if (this.config.executionMode !== 'PAPER' || this.state.executionMode !== 'PAPER') {
-      throw new Error('SECURITY GUARD: Live trading is disabled. Execution mode must remain PAPER.');
-    }
   }
 
   // ── Market Data & Tick Loop ────────────────────────────────────────────────
@@ -1047,7 +1681,7 @@ export class RollingATMStrategy extends EventEmitter {
       if (!this.lastFlatLogTime || now - this.lastFlatLogTime > 5_000) {
         this.lastFlatLogTime = now;
         this.log(
-          `Monitoring [PAPER] | BTC=$${price.toFixed(0)} | Fixed ATM=$${this.state.initialAtm} | ` +
+          `Monitoring [${this.mode}] | BTC=$${price.toFixed(0)} | Fixed ATM=$${this.state.initialAtm} | ` +
             `Next UP >=$${this.state.nextTriggers.up} | Next DOWN <=$${this.state.nextTriggers.down}`,
         );
       }
@@ -1077,7 +1711,7 @@ export class RollingATMStrategy extends EventEmitter {
     for (const leg of openLegs) {
       const hasExchangeProduct =
         this.productIdMap.size > 0 && this.getProductId(leg.strikePrice, leg.legType) !== null;
-      if (refreshUnlistedFromSpot && !hasExchangeProduct) {
+      if (!this.isLive && refreshUnlistedFromSpot && !hasExchangeProduct) {
         leg.currentPrice = this.estimatePaperFillPrice(leg.strikePrice, leg.legType);
       }
       const mark = leg.currentPrice ?? leg.entryPrice ?? 0;
@@ -1131,16 +1765,16 @@ export class RollingATMStrategy extends EventEmitter {
             }
           }
         } catch {
-          // If ticker fetch fails, fall back to synthetic spot-based mark estimate
-          for (const leg of openLegs) {
-            leg.currentPrice = this.estimatePaperFillPrice(leg.strikePrice, leg.legType);
+          if (!this.isLive) {
+            for (const leg of openLegs) {
+              leg.currentPrice = this.estimatePaperFillPrice(leg.strikePrice, leg.legType);
+            }
           }
         }
       }
     }
 
-    // Always recompute synthetic marks for unlisted strikes (e.g. 47600, 48400) and sum unrealized P&L
-    this.recomputePaperPnLFromCurrentPrices(true);
+    this.recomputePaperPnLFromCurrentPrices(!this.isLive);
   }
 
   private calcATM(price: number): number {
@@ -1367,10 +2001,14 @@ export class RollingATMStrategy extends EventEmitter {
     const snapshot = this.persistedState;
     if (!snapshot) return false;
 
-    // Only recover persisted state if there are OPEN in-flight positions from a crash/restart
-    // AND the configured Initial ATM matches the persisted session's Initial ATM.
-    // When stopped (0 open legs) or after the user updates Initial ATM in Settings,
-    // start fresh using the newly configured Initial ATM & spacing parameters.
+    // Do not cross-contaminate PAPER vs LIVE persisted sessions
+    if (snapshot.executionMode && snapshot.executionMode !== this.mode) {
+      this.log(
+        `Execution mode switched (${snapshot.executionMode} -> ${this.mode}) — starting clean session`,
+      );
+      return false;
+    }
+
     const openLegsInSnapshot = Array.isArray(snapshot.actualPositions)
       ? snapshot.actualPositions.filter(
           (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED',
@@ -1458,7 +2096,7 @@ export class RollingATMStrategy extends EventEmitter {
       (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED',
     ).length;
     this.log(
-      `Recovered PAPER ladder state: ${openCount} open actual legs, ${this.state.expectedPositions.length} expected legs, path=${formatStepPathKey(this.state.triggerPath)}`,
+      `Recovered ${this.mode} ladder state: ${openCount} open actual legs, ${this.state.expectedPositions.length} expected legs, path=${formatStepPathKey(this.state.triggerPath)}`,
     );
     return true;
   }
