@@ -1,0 +1,319 @@
+.strategy-dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  height: 100%;
+}
+
+.dashboard-controls {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  padding: 1rem;
+  background: linear-gradient(135deg, #1e1e2e 0%, #2d2d44 100%);
+  border-radius: 8px;
+  border: 1px solid #3d3d5c;
+}
+
+.control-group {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  flex: 1;
+}
+
+.control-label {
+  color: #a0a0b0;
+  font-weight: 500;
+  min-width: 120px;
+}
+
+.control-value {
+  padding: 0.5rem 1rem;
+  background: rgba(60, 60, 80, 0.5);
+  color: #4aff4a;
+  border-radius: 4px;
+  font-family: 'Courier New', monospace;
+  font-weight: 600;
+  min-width: 150px;
+}
+
+.dashboard-buttons {
+  display: flex;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+
+.btn-start,
+.btn-stop {
+  padding: 0.75rem 1.5rem;
+  border: none;
+  border-radius: 6px;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.btn-start {
+  background: linear-gradient(135deg, #4aff4a 0%, #2aff2a 100%);
+  color: #000;
+}
+
+.btn-start:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 16px rgba(74, 255, 74, 0.3);
+}
+
+.btn-start:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.btn-start:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-stop {
+  background: linear-gradient(135deg, #ff6b6b 0%, #ff4444 100%);
+  color: #fff;
+}
+
+.btn-stop:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 16px rgba(255, 68, 68, 0.3);
+}
+
+.btn-stop:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.btn-stop:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-pause {
+  padding: 0.75rem 1.5rem;
+  border: none;
+  border-radius: 6px;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  background: linear-gradient(135deg, #ffaa00 0%, #ff8800 100%);
+  color: #000;
+}
+
+.btn-pause:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 16px rgba(255, 136, 0, 0.35);
+}
+
+.btn-pause:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-resume {
+  padding: 0.75rem 1.5rem;
+  border: none;
+  border-radius: 6px;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  background: linear-gradient(135deg, #4aff4a 0%, #00cc44 100%);
+  color: #000;
+}
+
+.btn-resume:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 16px rgba(0, 204, 68, 0.35);
+}
+
+.btn-resume:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Status badge in dashboard header */
+.status-badge {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.4rem 0.9rem;
+  border-radius: 20px;
+  font-weight: 700;
+  font-size: 0.85rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.status-badge.status-idle     { background: rgba(100,100,120,0.3); color: #9090b0; border: 1px solid #555577; }
+.status-badge.status-init     { background: rgba(74,136,255,0.2);  color: #6aaaff; border: 1px solid #4488cc; }
+.status-badge.status-running  { background: rgba(74,255,74,0.15);  color: #4ae280; border: 1px solid #2aaa50; }
+.status-badge.status-paused   { background: rgba(255,170,0,0.15);  color: #ffaa00; border: 1px solid #cc8800; }
+.status-badge.status-stopping { background: rgba(255,107,107,0.15); color: #ff8080; border: 1px solid #cc4444; }
+.status-badge.status-error    { background: rgba(255,50,50,0.2);   color: #ff5555; border: 1px solid #cc2222; }
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.status-dot.status-running { background: #4ae280; animation: pulse-green 1.5s ease-in-out infinite; }
+.status-dot.status-paused  { background: #ffaa00; }
+@keyframes pulse-green {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0.4; }
+}
+
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 1rem;
+  flex: 1;
+}
+
+.dashboard-card {
+  padding: 1rem;
+  background: linear-gradient(135deg, #1e1e2e 0%, #2d2d44 100%);
+  border-radius: 8px;
+  border: 1px solid #3d3d5c;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.card-title {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: #a0a0b0;
+  border-bottom: 1px solid #3d3d5c;
+  padding-bottom: 0.5rem;
+}
+
+.card-metric {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.metric-label {
+  color: #808090;
+  font-size: 0.9rem;
+}
+
+.metric-value {
+  color: #4aff4a;
+  font-family: 'Courier New', monospace;
+  font-weight: 600;
+  font-size: 1.1rem;
+}
+
+.metric-value.warning {
+  color: #ffaa00;
+}
+
+.metric-value.danger {
+  color: #ff6b6b;
+}
+
+.position-structure {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.position-side {
+  padding: 1rem;
+  background: rgba(60, 60, 80, 0.3);
+  border-radius: 6px;
+  border: 1px solid #3d3d5c;
+}
+
+.position-side-title {
+  font-weight: 600;
+  color: #a0a0b0;
+  margin-bottom: 0.5rem;
+  text-align: center;
+}
+
+.position-side.calls {
+  border-left: 3px solid #4aff4a;
+}
+
+.position-side.puts {
+  border-left: 3px solid #ff6b6b;
+}
+
+.leg-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0.5rem;
+  background: rgba(30, 30, 40, 0.5);
+  border-radius: 4px;
+  margin-bottom: 0.25rem;
+  font-size: 0.85rem;
+}
+
+.leg-strike {
+  color: #e0e0e0;
+  font-weight: 600;
+  min-width: 80px;
+}
+
+.leg-status {
+  padding: 0.2rem 0.4rem;
+  border-radius: 3px;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.leg-status.active {
+  background: #4aff4a;
+  color: #000;
+}
+
+.leg-status.closed {
+  background: #666;
+  color: #fff;
+}
+
+@media (max-width: 1400px) {
+  .dashboard-grid {
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  }
+}
+
+@media (max-width: 768px) {
+  .dashboard-controls {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .dashboard-buttons {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .btn-start,
+  .btn-stop {
+    flex: 1;
+  }
+
+  .dashboard-grid {
+    grid-template-columns: 1fr;
+  }
+}

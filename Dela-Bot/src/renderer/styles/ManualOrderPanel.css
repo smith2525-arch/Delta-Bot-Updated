@@ -1,0 +1,196 @@
+.manual-order-panel {
+  background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+  border: 1px solid #2d2d4e;
+  border-radius: 10px;
+  padding: 1.25rem 1.5rem 1.5rem;
+  margin-top: 1rem;
+}
+
+.manual-order-title {
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: #e0e0f0;
+  margin: 0 0 1rem;
+  letter-spacing: 0.3px;
+}
+
+/* ── Form layout ──────────────────────────────────────────── */
+.manual-order-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.mo-row {
+  display: flex;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.mo-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  flex: 1;
+  min-width: 120px;
+}
+
+.mo-group label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #8888aa;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.mo-group input {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid #3a3a5c;
+  border-radius: 6px;
+  color: #e0e0f0;
+  font-size: 0.9rem;
+  padding: 0.5rem 0.75rem;
+  outline: none;
+  transition: border-color 0.2s;
+}
+
+.mo-group input:focus {
+  border-color: #5555aa;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.mo-group input::placeholder {
+  color: #555578;
+}
+
+/* ── Toggle groups ────────────────────────────────────────── */
+.mo-toggle-group {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.mo-toggle {
+  flex: 1;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid #3a3a5c;
+  border-radius: 6px;
+  background: transparent;
+  color: #8888aa;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s;
+  text-transform: uppercase;
+}
+
+.mo-toggle:hover:not(.active) {
+  border-color: #5555aa;
+  color: #c0c0e0;
+}
+
+/* CE / PE */
+.mo-toggle.ce.active  { background: #1a3a5c; border-color: #4488cc; color: #88ccff; }
+.mo-toggle.pe.active  { background: #3a1a5c; border-color: #8844cc; color: #cc88ff; }
+
+/* BUY / SELL */
+.mo-toggle.buy.active  { background: #1a3a1a; border-color: #44aa44; color: #88ee88; }
+.mo-toggle.sell.active { background: #3a1a1a; border-color: #aa4444; color: #ee8888; }
+
+/* MARKET / LIMIT generic active */
+.mo-toggle.active:not(.ce):not(.pe):not(.buy):not(.sell) {
+  background: #2a2a4c;
+  border-color: #6666cc;
+  color: #aaaaff;
+}
+
+/* ── Summary bar ──────────────────────────────────────────── */
+.mo-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.5rem 0.75rem;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid #2a2a4a;
+  border-radius: 6px;
+  font-size: 0.88rem;
+  color: #b0b0cc;
+}
+
+.mo-side-label {
+  font-weight: 800;
+  font-size: 0.85rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+}
+
+.mo-side-label.buy  { background: rgba(68,170,68,0.2);  color: #88ee88; border: 1px solid #44aa44; }
+.mo-side-label.sell { background: rgba(170,68,68,0.2);  color: #ee8888; border: 1px solid #aa4444; }
+
+/* ── Submit button ────────────────────────────────────────── */
+.mo-submit {
+  padding: 0.75rem;
+  border: none;
+  border-radius: 7px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+  letter-spacing: 0.4px;
+  transition: all 0.2s;
+}
+
+.mo-submit.buy {
+  background: linear-gradient(135deg, #44aa44 0%, #33cc33 100%);
+  color: #001800;
+}
+
+.mo-submit.buy:hover:not(:disabled) {
+  box-shadow: 0 6px 14px rgba(68,200,68,0.35);
+  transform: translateY(-1px);
+}
+
+.mo-submit.sell {
+  background: linear-gradient(135deg, #cc4444 0%, #ee3333 100%);
+  color: #fff;
+}
+
+.mo-submit.sell:hover:not(:disabled) {
+  box-shadow: 0 6px 14px rgba(200,68,68,0.35);
+  transform: translateY(-1px);
+}
+
+.mo-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none !important;
+}
+
+/* ── Result banner ────────────────────────────────────────── */
+.mo-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: center;
+  margin-top: 0.75rem;
+  padding: 0.6rem 0.9rem;
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+
+.mo-result.success {
+  background: rgba(68, 170, 68, 0.1);
+  border: 1px solid #44aa44;
+  color: #88ee88;
+}
+
+.mo-result.error {
+  background: rgba(200, 60, 60, 0.12);
+  border: 1px solid #aa4444;
+  color: #ee8888;
+}
+
+.mo-result-label {
+  font-weight: 800;
+  text-transform: uppercase;
+  font-size: 0.75rem;
+  letter-spacing: 0.5px;
+}

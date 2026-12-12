@@ -1,0 +1,205 @@
+.config-form-container {
+  background-color: var(--card-bg);
+  padding: 2rem;
+  border-radius: 12px;
+  border: 2px solid var(--border-color);
+  max-width: 600px;
+  max-height: 80vh;
+  overflow-y: auto;
+  margin-bottom: 2rem;
+}
+
+.config-form-container h2 {
+  margin-bottom: 1.5rem;
+  color: var(--primary-color);
+  font-size: 1.5rem;
+}
+
+.error-message {
+  background-color: rgba(255, 51, 51, 0.1);
+  color: var(--error-color);
+  padding: 1rem;
+  border-radius: 6px;
+  margin-bottom: 1.5rem;
+  border-left: 4px solid var(--error-color);
+}
+
+.config-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1.2rem;
+}
+
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.form-group label {
+  font-weight: 500;
+  color: var(--text-primary);
+  font-size: 0.95rem;
+}
+
+.form-group input,
+.form-group textarea {
+  padding: 0.8rem;
+  background-color: var(--darker-bg);
+  border: 2px solid var(--border-color);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-family: var(--font-family);
+  transition: all 0.3s ease;
+  font-size: 0.95rem;
+}
+
+.form-group input:focus,
+.form-group textarea:focus {
+  outline: none;
+  border-color: var(--primary-color);
+  box-shadow: 0 0 12px rgba(0, 102, 204, 0.3);
+}
+
+.form-group input:disabled,
+.form-group textarea:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+}
+
+.submit-btn {
+  padding: 1rem;
+  background: linear-gradient(135deg, var(--primary-color), var(--secondary-color));
+  color: white;
+  border: none;
+  border-radius: 6px;
+  font-weight: 600;
+  font-size: 1rem;
+  cursor: pointer;
+  transition: all 0.3s ease;
+  margin-top: 1rem;
+}
+
+.submit-btn:hover:not(:disabled) {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(0, 102, 204, 0.4);
+}
+
+.submit-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ── Expiry date section ──────────────────────────────────── */
+.expiry-section {
+  margin-top: 1.5rem;
+  padding: 1.25rem;
+  background: rgba(0,102,204,0.07);
+  border: 1px solid rgba(0,102,204,0.25);
+  border-radius: 8px;
+}
+
+.expiry-section h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.95rem;
+  color: var(--primary-color);
+}
+
+.expiry-hint {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  margin: 0 0 0.85rem;
+  line-height: 1.5;
+}
+
+.expiry-row {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.fetch-btn {
+  padding: 0.5rem 1rem;
+  background: var(--primary-color);
+  border: none;
+  border-radius: 6px;
+  color: #fff;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.2s;
+  white-space: nowrap;
+}
+
+.fetch-btn:hover:not(:disabled) { opacity: 0.85; }
+.fetch-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.expiry-select,
+.expiry-input {
+  flex: 1;
+  min-width: 160px;
+  padding: 0.5rem 0.75rem;
+  background: rgba(255,255,255,0.05);
+  border: 1px solid #3a3a5c;
+  border-radius: 6px;
+  color: #e0e0f0;
+  font-size: 0.9rem;
+  outline: none;
+}
+
+.expiry-select option { background: #1e1e3a; color: #e0e0f0; }
+
+.expiry-error  { margin-top: 0.5rem; font-size: 0.8rem; color: #ee6666; }
+.expiry-active { margin-top: 0.5rem; font-size: 0.82rem; color: #88bbff; }
+.expiry-active strong { color: #aaccff; }
+
+.config-info {
+  margin-top: 2rem;
+  padding: 1.5rem;
+  background-color: rgba(0, 102, 204, 0.1);
+  border-radius: 6px;
+  border-left: 4px solid var(--primary-color);
+}
+
+.config-info h3 {
+  margin-bottom: 1rem;
+  color: var(--primary-color);
+}
+
+.config-info ul {
+  list-style: none;
+  padding-left: 0;
+}
+
+.config-info li {
+  padding: 0.5rem 0;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  display: flex;
+  align-items: flex-start;
+}
+
+.config-info li:before {
+  content: '▸';
+  margin-right: 0.8rem;
+  color: var(--primary-color);
+  font-weight: bold;
+}
+
+@media (max-width: 768px) {
+  .config-form-container {
+    max-width: 100%;
+    padding: 1.5rem;
+  }
+
+  .form-row {
+    grid-template-columns: 1fr;
+  }
+}
