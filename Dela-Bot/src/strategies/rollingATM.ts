@@ -603,63 +603,24 @@ export class RollingATMStrategy extends EventEmitter {
 
   private resolveListedStraddleStrike(
     requestedStrike: number,
-    preferredDir: 'UP' | 'DOWN' | 'NEAREST',
+    _preferredDir: 'UP' | 'DOWN' | 'NEAREST',
   ): number | null {
-    // 1. If product map is empty (offline paper simulation), apply explicit fallback map if set
-    if (this.productIdMap.size === 0) {
-      const explicit = this.resolveConfiguredFallbackStrike(requestedStrike);
-      if (explicit !== null && !this.isStrikeOccupied(explicit)) {
-        return explicit;
-      }
-      return requestedStrike;
-    }
-
-    // 2. Exact strike available on exchange for both CE and PE
-    if (
-      this.getProductId(requestedStrike, 'CE') &&
-      this.getProductId(requestedStrike, 'PE') &&
-      !this.isStrikeOccupied(requestedStrike)
-    ) {
-      return requestedStrike;
-    }
-
-    // 3. Explicit strikeFallbackMap override if configured and available
+    // 1. Honor explicit user-configured strikeFallbackMap override first (if unoccupied)
     const explicit = this.resolveConfiguredFallbackStrike(requestedStrike);
-    if (
-      explicit !== null &&
-      this.getProductId(explicit, 'CE') &&
-      this.getProductId(explicit, 'PE') &&
-      !this.isStrikeOccupied(explicit)
-    ) {
+    if (explicit !== null && !this.isStrikeOccupied(explicit)) {
       this.log(
         `[Strike Fallback] ${requestedStrike} mapped via configured fallback -> ${explicit}`,
       );
       return explicit;
     }
 
-    // 4. Nearest available unoccupied straddle strike on the exchange in the move direction
-    const available = this.getListedUnoccupiedStraddleStrikes();
-    if (available.length === 0) return null;
-
-    let chosen: number | undefined;
-    if (preferredDir === 'UP') {
-      chosen = available.find((s) => s >= requestedStrike);
-    } else if (preferredDir === 'DOWN') {
-      const below = available.filter((s) => s <= requestedStrike);
-      chosen = below.length > 0 ? below[below.length - 1] : undefined;
+    // 2. In PAPER mode, always preserve the exact configured mathematical ladder strike
+    //    (e.g. 47600, 48400, 61600) rather than snapping to Delta's 500/1000-pt listed grid.
+    if (this.config.executionMode === 'PAPER') {
+      return requestedStrike;
     }
 
-    if (chosen === undefined) {
-      // Fallback to absolute nearest unoccupied listed straddle strike
-      chosen = available.reduce((best, cur) =>
-        Math.abs(cur - requestedStrike) < Math.abs(best - requestedStrike) ? cur : best,
-      );
-    }
-
-    this.log(
-      `[Strike Fallback] Requested straddle @${requestedStrike} unavailable — using nearest available @${chosen}`,
-    );
-    return chosen;
+    return requestedStrike;
   }
 
   // ── Section 8: Target-vs-Actual Reconciliation & PAPER Execution ───────────
@@ -805,46 +766,27 @@ export class RollingATMStrategy extends EventEmitter {
       ledgerRecord.status = 'PENDING';
       this.state.pendingOrders.push(ledgerRecord);
 
-      // Contract availability check when live option chain was loaded:
-      // NEVER guess nearest strike — only accept exact strike or configured strikeFallbackMap.
-      if (this.productIdMap.size > 0) {
-        let resolvedStrike = item.strikePrice;
-        let pid = this.getProductId(resolvedStrike, item.legType);
-
-        if (!pid && item.requestedStrike === item.strikePrice) {
-          const fallback = this.resolveConfiguredFallbackStrike(item.requestedStrike);
-          if (fallback !== null) {
-            resolvedStrike = fallback;
-            pid = this.getProductId(resolvedStrike, item.legType);
-          }
-        }
-
-        if (!pid) {
-          const rejectMsg =
-            `Strike ${item.requestedStrike} ${item.legType} unavailable on expiry "${item.expiry}" ` +
-            `and no valid client-approved strikeFallbackMap entry configured`;
-          ledgerRecord.status = 'REJECTED';
-          ledgerRecord.reason = rejectMsg;
-          this.state.pendingOrders = this.state.pendingOrders.filter((o) => o.orderId !== orderId);
-          this.state.rejectedOrders.push(ledgerRecord);
-          rejectedReasons.push(rejectMsg);
-          this.addError(`[PAPER Reject] ${rejectMsg}`);
-          continue;
-        }
-
-        // Update item/key if fallback resolved during availability check
-        if (resolvedStrike !== item.strikePrice) {
-          item.strikePrice = resolvedStrike;
-          item.key = buildPositionKey(item.underlying, item.expiry, resolvedStrike, item.legType, item.side);
-          ledgerRecord.strikePrice = resolvedStrike;
+      // Apply explicit strikeFallbackMap if configured; never reject custom mathematical
+      // strikes in PAPER mode even when Delta's live option chain uses 500/1000-pt intervals.
+      if (item.requestedStrike === item.strikePrice) {
+        const fallback = this.resolveConfiguredFallbackStrike(item.requestedStrike);
+        if (fallback !== null && fallback !== item.strikePrice) {
+          item.strikePrice = fallback;
+          item.key = buildPositionKey(
+            item.underlying,
+            item.expiry,
+            fallback,
+            item.legType,
+            item.side,
+          );
+          ledgerRecord.strikePrice = fallback;
           ledgerRecord.key = item.key;
 
-          // Re-verify no duplicate open position already exists at the fallback strike
           const alreadyOpen = this.state.actualPositions.some(
             (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED' && l.key === item.key,
           );
           if (alreadyOpen) {
-            const dupMsg = `Fallback strike ${resolvedStrike} ${item.legType} already open — skipping duplicate order`;
+            const dupMsg = `Fallback strike ${fallback} ${item.legType} already open — skipping duplicate order`;
             ledgerRecord.status = 'REJECTED';
             ledgerRecord.reason = dupMsg;
             this.state.pendingOrders = this.state.pendingOrders.filter((o) => o.orderId !== orderId);
@@ -1364,14 +1306,30 @@ export class RollingATMStrategy extends EventEmitter {
     const snapshot = this.persistedState;
     if (!snapshot) return false;
 
-    const hasActual = Array.isArray(snapshot.actualPositions) && snapshot.actualPositions.length > 0;
-    const hasExpected = Array.isArray(snapshot.expectedPositions) && snapshot.expectedPositions.length > 0;
-    if (!hasActual && !hasExpected) return false;
+    // Only recover persisted state if there are OPEN in-flight positions from a crash/restart
+    // AND the configured Initial ATM matches the persisted session's Initial ATM.
+    // When stopped (0 open legs) or after the user updates Initial ATM in Settings,
+    // start fresh using the newly configured Initial ATM & spacing parameters.
+    const openLegsInSnapshot = Array.isArray(snapshot.actualPositions)
+      ? snapshot.actualPositions.filter(
+          (l) => l.status !== 'CLOSED' && l.status !== 'CANCELLED',
+        )
+      : [];
+    if (openLegsInSnapshot.length === 0) return false;
 
-    const fixedAtm =
-      typeof snapshot.initialAtm === 'number' && snapshot.initialAtm > 0
-        ? snapshot.initialAtm
-        : this.config.initialAtm ?? 60000;
+    const configuredAtm = this.config.initialAtm ?? 60000;
+    if (
+      typeof snapshot.initialAtm === 'number' &&
+      snapshot.initialAtm > 0 &&
+      snapshot.initialAtm !== configuredAtm
+    ) {
+      this.log(
+        `Config Initial ATM updated (${snapshot.initialAtm} -> ${configuredAtm}) — resetting persisted state to match new config`,
+      );
+      return false;
+    }
+
+    const fixedAtm = configuredAtm;
 
     this.state.initialAtm = fixedAtm;
     this.state.atmPrice = fixedAtm;

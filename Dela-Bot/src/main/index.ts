@@ -66,6 +66,17 @@ function persistStrategyState(state: StrategyState): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf-8');
 }
+
+function clearPersistedState(): void {
+  try {
+    const filePath = getStatePath();
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // ignore
+  }
+}
 // ─────────────────────────────────────────────────────────────────────────────
 
 let mainWindow: BrowserWindow | null = null;
@@ -229,6 +240,11 @@ ipcMain.handle('strategy:saveConfig', async (_event, config: StrategyConfig) => 
     throw new Error(`Invalid config: ${validation.errors.join(', ')}`);
   }
   persistConfig(config);
+  // Clear stale persisted state when saving new config while stopped so new Initial ATM
+  // and spacing parameters take effect immediately on initialize().
+  if (!strategy || !strategy.getState().isActive) {
+    clearPersistedState();
+  }
   return { success: true };
 });
 

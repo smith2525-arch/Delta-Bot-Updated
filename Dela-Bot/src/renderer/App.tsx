@@ -52,7 +52,7 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <div className="dashboard-container">
-            {showConfig && <ConfigForm />}
+            {showConfig && <ConfigForm onSaved={() => setShowConfig(false)} />}
 
             <div className="main-content">
               <AlgoPanel />

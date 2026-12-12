@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { StrategyConfig } from '@types/strategy';
 import { useStrategyStore } from '../store/strategyStore';
 import '../styles/ConfigForm.css';
@@ -24,7 +24,11 @@ function parseFallbackMap(raw: string): Record<string, number> {
   return result;
 }
 
-export const ConfigForm: React.FC = () => {
+interface ConfigFormProps {
+  onSaved?: () => void;
+}
+
+export const ConfigForm: React.FC<ConfigFormProps> = ({ onSaved }) => {
   const { config, isLoading, error, saveConfig } = useStrategyStore();
   const [formData, setFormData] = useState<Partial<StrategyConfig>>(
     config || {
@@ -52,6 +56,13 @@ export const ConfigForm: React.FC = () => {
   const [availableExpiries, setAvailableExpiries] = useState<string[]>([]);
   const [fetchingExpiries, setFetchingExpiries] = useState(false);
   const [expiryError, setExpiryError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (config) {
+      setFormData(config);
+      setFallbackInput(formatFallbackMap(config.strikeFallbackMap));
+    }
+  }, [config]);
 
   const handleChange = (
     e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>,
@@ -97,6 +108,7 @@ export const ConfigForm: React.FC = () => {
         executionMode: 'PAPER',
         strikeFallbackMap: parseFallbackMap(fallbackInput),
       });
+      onSaved?.();
     } catch (err) {
       console.error('Failed to save config:', err);
     }
@@ -166,14 +178,14 @@ export const ConfigForm: React.FC = () => {
               type="number"
               id="initialAtm"
               name="initialAtm"
-              value={formData.initialAtm ?? 60000}
+              value={formData.initialAtm ?? ''}
               onChange={handleChange}
               required
               disabled={isLoading}
-              min="100"
-              step="100"
+              min="1"
+              step="1"
             />
-            <small>Fixed reference ATM (default: 60,000)</small>
+            <small>Fixed reference ATM (e.g. 60000 or 47600)</small>
           </div>
         </div>
 
@@ -184,7 +196,7 @@ export const ConfigForm: React.FC = () => {
               type="number"
               id="initialStraddleCount"
               name="initialStraddleCount"
-              value={formData.initialStraddleCount ?? 5}
+              value={formData.initialStraddleCount ?? ''}
               onChange={handleChange}
               required
               disabled={isLoading}
@@ -201,11 +213,12 @@ export const ConfigForm: React.FC = () => {
               type="number"
               id="initialStrikeSpacing"
               name="initialStrikeSpacing"
-              value={formData.initialStrikeSpacing ?? 800}
+              value={formData.initialStrikeSpacing ?? ''}
               onChange={handleChange}
               required
               disabled={isLoading}
-              min="50"
+              min="1"
+              step="1"
             />
             <small>Spacing between initial straddles (default: 800)</small>
           </div>
@@ -218,11 +231,12 @@ export const ConfigForm: React.FC = () => {
               type="number"
               id="adjustmentMovement"
               name="adjustmentMovement"
-              value={formData.adjustmentMovement ?? 400}
+              value={formData.adjustmentMovement ?? ''}
               onChange={handleChange}
               required
               disabled={isLoading}
-              min="50"
+              min="1"
+              step="1"
             />
             <small>BTC trigger crossing interval (default: 400)</small>
           </div>
@@ -233,11 +247,12 @@ export const ConfigForm: React.FC = () => {
               type="number"
               id="adjustmentStrikeSpacing"
               name="adjustmentStrikeSpacing"
-              value={formData.adjustmentStrikeSpacing ?? 400}
+              value={formData.adjustmentStrikeSpacing ?? ''}
               onChange={handleChange}
               required
               disabled={isLoading}
-              min="50"
+              min="1"
+              step="1"
             />
             <small>Outer ladder extension step (default: 400)</small>
           </div>
@@ -250,7 +265,7 @@ export const ConfigForm: React.FC = () => {
               type="number"
               id="quantity"
               name="quantity"
-              value={formData.quantity ?? 1}
+              value={formData.quantity ?? ''}
               onChange={handleChange}
               required
               disabled={isLoading}
